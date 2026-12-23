@@ -8,13 +8,13 @@ USE_NVIDIA="${RBNX_MINECRAFT_USE_NVIDIA:-0}"
 CLIENT_PID=""
 PROVIDER_PID=""
 VIEWER_PID=""
-if [ ! -x "$VENV/bin/python3" ]; then
+if [ ! -x "$VENV/bin/python3" ] || ! "$VENV/bin/python3" -c 'import grpc' >/dev/null 2>&1; then
   bash "$PKG_ROOT/scripts/build.sh"
 fi
 
 ROS_SETUP="${RBNX_MINECRAFT_ROS_SETUP:-}"
 if [ -z "$ROS_SETUP" ]; then
-  for candidate in /opt/ros/jazzy/setup.bash /opt/ros/humble/setup.bash; do
+  for candidate in "/opt/ros/${ROS_DISTRO:-jazzy}/setup.bash" /opt/ros/jazzy/setup.bash /opt/ros/humble/setup.bash /opt/ros/lyrical/setup.bash; do
     if [ -f "$candidate" ]; then
       ROS_SETUP="$candidate"
       break

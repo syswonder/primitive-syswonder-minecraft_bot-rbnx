@@ -5,19 +5,37 @@ import com.google.gson.JsonObject;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.util.Mth;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.client.event.MovementInputUpdateEvent;
 import net.minecraftforge.event.TickEvent;
 
 /** Executes bounded movement commands through normal client movement input. */
 public final class MinecraftControl {
     private static final double WALK_SPEED_BLOCKS_PER_SECOND = 4.317;
+    private static final long AUTO_STEP_JUMP_COOLDOWN_NANOS = 450_000_000L;
+    private final SimulationClock simulationClock;
     private ActiveMove activeMove;
     private ActiveVelocity activeVelocity;
     private boolean respawnRequested;
+    private long lastAutoStepJumpNanos;
+    private BooleanSupplier actionActive = () -> false;
+
+    public MinecraftControl(SimulationClock simulationClock) {
+        this.simulationClock = simulationClock;
+    }
+
+    /** Installs the colocated action-state guard used by new motion commands. */
+    void setActionActive(BooleanSupplier value) {
+        actionActive = value;
+    }
 
     /** Starts one movement command on the client thread and completes after its duration. */
     public CompletableFuture<JsonObject> move(String direction, long durationMs) {
@@ -56,11 +74,12 @@ public final class MinecraftControl {
         minecraft.execute(() -> {
             try {
                 LocalPlayer player = requirePlayer(minecraft);
+                requireNoActionMotion();
                 validateViewRotation(yawDegrees, pitchDegrees);
                 finishActive(new IllegalStateException("movement replaced by a newer command"));
                 finishVelocity(new IllegalStateException("movement replaced by a newer command"));
                 applyViewRotation(player, yawDegrees, pitchDegrees);
-                result.complete(ObservationFactory.create(minecraft));
+                result.complete(ObservationFactory.create(minecraft, simulationClock));
             } catch (Exception exception) {
                 result.completeExceptionally(exception);
             }
@@ -76,11 +95,25 @@ public final class MinecraftControl {
             double pitchDegrees,
             long durationMs
     ) {
+        return moveVelocity(linearX, linearY, yawDegrees, pitchDegrees, durationMs, true);
+    }
+
+    /** Applies supported chassis velocity fields with configurable 1-block auto-step jumping. */
+    public CompletableFuture<JsonObject> moveVelocity(
+            double linearX,
+            double linearY,
+            double yawDegrees,
+            double pitchDegrees,
+            long durationMs,
+            boolean autoStepJump
+    ) {
         CompletableFuture<JsonObject> result = new CompletableFuture<>();
         Minecraft minecraft = Minecraft.getInstance();
         minecraft.execute(() -> {
             try {
-                startVelocityMove(minecraft, linearX, linearY, yawDegrees, pitchDegrees, durationMs, result);
+                startVelocityMove(
+                        minecraft, linearX, linearY, yawDegrees, pitchDegrees, durationMs,
+                        autoStepJump, result);
             } catch (Exception exception) {
                 result.completeExceptionally(exception);
             }
@@ -96,7 +129,7 @@ public final class MinecraftControl {
             finishActive(null);
             finishVelocity(null);
             try {
-                result.complete(ObservationFactory.create(minecraft));
+                result.complete(ObservationFactory.create(minecraft, simulationClock));
             } catch (Exception exception) {
                 result.completeExceptionally(exception);
             }
@@ -104,10 +137,10 @@ public final class MinecraftControl {
         return result;
     }
 
-    /** Releases all active movement immediately before an item action starts. */
+    /** Releases all active movement immediately before a Minecraft action starts. */
     void stopForAction() {
-        finishActive(new IllegalStateException("movement stopped by an item action"));
-        finishVelocity(new IllegalStateException("movement stopped by an item action"));
+        finishActive(new IllegalStateException("movement stopped by a Minecraft action"));
+        finishVelocity(new IllegalStateException("movement stopped by a Minecraft action"));
     }
 
     /** Completes a bounded movement when its deadline passes at client tick end. */
@@ -139,11 +172,57 @@ public final class MinecraftControl {
     /** Applies proportional planar movement input while a velocity command is active. */
     public void onMovementInput(MovementInputUpdateEvent event) {
         ActiveVelocity velocity = activeVelocity;
-        if (velocity == null || event.getEntity() != Minecraft.getInstance().player) {
+        Minecraft minecraft = Minecraft.getInstance();
+        if (velocity == null || event.getEntity() != minecraft.player) {
             return;
         }
         event.getInput().forwardImpulse = (float) (velocity.linearX() / WALK_SPEED_BLOCKS_PER_SECOND);
         event.getInput().leftImpulse = (float) (velocity.linearY() / WALK_SPEED_BLOCKS_PER_SECOND);
+
+        // Controlled 1-block auto-step jump: ONLY triggers when moving forward, colliding
+        // horizontally on ground, and pure collision rays confirm a climbable <= 1.0 m curb/step
+        // with full >= 2.0 m headroom above (never jumps against walls, closed doors, or fences).
+        LocalPlayer player = minecraft.player;
+        ClientLevel level = minecraft.level;
+        if (velocity.autoStepJump()
+                && player != null && level != null
+                && velocity.linearX() > 0.15
+                && player.onGround()
+                && player.horizontalCollision) {
+            long now = System.nanoTime();
+            if (now - lastAutoStepJumpNanos >= AUTO_STEP_JUMP_COOLDOWN_NANOS
+                    && isClimbableOneBlockStepAhead(level, player)) {
+                event.getInput().jumping = true;
+                lastAutoStepJumpNanos = now;
+            }
+        }
+    }
+
+    /** Pure collision-ray check for a <= 1-block climbable step with >= 2 blocks headroom ahead. */
+    private static boolean isClimbableOneBlockStepAhead(ClientLevel level, LocalPlayer player) {
+        double yawRad = Math.toRadians(player.getYRot());
+        double fx = -Math.sin(yawRad);
+        double fz = Math.cos(yawRad);
+        double px = player.getX();
+        double py = player.getY();
+        double pz = player.getZ();
+
+        Vec3 lowStart = new Vec3(px, py + 0.55, pz);
+        Vec3 lowEnd = lowStart.add(fx * 0.90, 0.0, fz * 0.90);
+        var lowHit = level.clip(new ClipContext(lowStart, lowEnd, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player));
+        if (lowHit.getType() != HitResult.Type.BLOCK) {
+            return false;
+        }
+        // Check headroom at +1.15 m and +2.05 m above current feet (must both be clear across 0.95 m)
+        for (double h : new double[] {1.15, 2.05}) {
+            Vec3 s = new Vec3(px, py + h, pz);
+            Vec3 e = s.add(fx * 0.95, 0.0, fz * 0.95);
+            var hit = level.clip(new ClipContext(s, e, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player));
+            if (hit.getType() == HitResult.Type.BLOCK) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Ends commands outside a world or requests one respawn per player death. */
@@ -178,8 +257,10 @@ public final class MinecraftControl {
             double yawDegrees,
             double pitchDegrees,
             long durationMs,
+            boolean autoStepJump,
             CompletableFuture<JsonObject> result
     ) {
+        requireNoActionMotion();
         if (!Double.isFinite(linearX) || !Double.isFinite(linearY)
                 || !Double.isFinite(yawDegrees) || !Double.isFinite(pitchDegrees)) {
             throw new IllegalArgumentException("movement and view values must be finite");
@@ -205,6 +286,7 @@ public final class MinecraftControl {
                 player.getXRot(),
                 yawDegrees,
                 pitchDegrees,
+                autoStepJump,
                 result);
     }
 
@@ -216,6 +298,7 @@ public final class MinecraftControl {
             CompletableFuture<JsonObject> result
     ) {
         Minecraft minecraft = Minecraft.getInstance();
+        requireNoActionMotion();
         LocalPlayer player = requirePlayer(minecraft);
         KeyMapping key = keyFor(minecraft, direction);
         finishActive(new IllegalStateException("movement replaced by a newer command"));
@@ -224,6 +307,13 @@ public final class MinecraftControl {
         activeMove = new ActiveMove(
                 key, untilNanos, player.getX(), player.getZ(), targetDistance, result);
         key.setDown(true);
+    }
+
+    /** Prevents Nav2 or manual commands from racing a native Minecraft action. */
+    private void requireNoActionMotion() {
+        if (actionActive.getAsBoolean()) {
+            throw new IllegalStateException("movement is unavailable while a Minecraft action is active");
+        }
     }
 
     /** Releases the active key and resolves its result with the latest observation. */
@@ -242,7 +332,7 @@ public final class MinecraftControl {
             result.completeExceptionally(failure);
         } else {
             try {
-                result.complete(ObservationFactory.create(Minecraft.getInstance()));
+                result.complete(ObservationFactory.create(Minecraft.getInstance(), simulationClock));
             } catch (Exception exception) {
                 result.completeExceptionally(exception);
             }
@@ -262,7 +352,7 @@ public final class MinecraftControl {
             velocity.result().completeExceptionally(failure);
         } else {
             try {
-                velocity.result().complete(ObservationFactory.create(Minecraft.getInstance()));
+                velocity.result().complete(ObservationFactory.create(Minecraft.getInstance(), simulationClock));
             } catch (Exception exception) {
                 velocity.result().completeExceptionally(exception);
             }
@@ -351,6 +441,7 @@ public final class MinecraftControl {
             float startPitch,
             double yawDegrees,
             double pitchDegrees,
+            boolean autoStepJump,
             CompletableFuture<JsonObject> result
     ) {}
 }
