@@ -6,7 +6,7 @@ This package connects a Minecraft Java 1.20.4 Forge client to Robonix 1.2. A For
 
 - Minecraft Java 1.20.4
 - Forge 49.2.0
-- JDK 17 (`scripts/build.sh` probes `JAVA17_HOME`, `JAVA_HOME`, and `/usr/lib/jvm/java-17*`)
+- JDK 17 (`scripts/build.sh` and `scripts/run-client.sh` probe `JAVA17_HOME`, `JAVA_HOME`, and `/usr/lib/jvm/java-17*`)
 - ROS 2 Jazzy on Ubuntu 24.04 (Python 3.12); Humble and Lyrical are also auto-detected by `scripts/start.sh`
 - Target Robonix release: `syswonder/robonix` 1.2 (CI baseline pin in `.github/workflows/ci.yml` will be updated once the 1.2 tag is published)
 
@@ -38,6 +38,14 @@ rbnx start -p . \
 The client Mod listens on `127.0.0.1:25576` by default; `scripts/start.sh` reuses a client already listening there instead of launching another one.
 
 The package also starts a local framebuffer viewer at `http://127.0.0.1:8765/`. The page shows the latest JPEG alongside a fixed-scale depth visualization (0–32 blocks; invalid sky pixels are black). Set `RBNX_MINECRAFT_VIEWER_HOST=0.0.0.0` only on a trusted network; non-loopback binds require `RBNX_MINECRAFT_VIEWER_ALLOWED_HOST`.
+
+### Off-screen NVIDIA rendering
+
+Set `RBNX_MINECRAFT_USE_NVIDIA=1` (and optionally `MC_NVIDIA_DISPLAY=:48`) to run the client on a rootless, isolated NVIDIA Xorg server without `sudo` or opening a desktop window. If NVIDIA display setup fails, startup fails closed with exit status `78` instead of falling back to the desktop. See [`docs/offscreen-rendering.md`](docs/offscreen-rendering.md) for details and troubleshooting.
+
+### Optional server-chat bridge
+
+The server-chat bridge is disabled by default (`RBNX_MINECRAFT_CHAT_ENABLED=0`). Set `RBNX_MINECRAFT_CHAT_ENABLED=1` to run it as a non-fatal companion process that forwards addressed player chat (default prefix `@bot`, configurable via `RBNX_MINECRAFT_CHAT_PREFIX`) to `ROBONIX_LIAISON_ENDPOINT` (default `127.0.0.1:50081`) and relays progress back to server chat. Restrict access with `RBNX_MINECRAFT_CHAT_ALLOWED_PLAYERS` (comma-separated UUIDs or player names); exiting the bridge does not stop the driver, viewer, or Minecraft client.
 
 ## Configuration Highlights
 

@@ -513,6 +513,15 @@ def lidar_ring_entries(result: dict[str, Any]) -> list[dict[str, Any]]:
             "values": values,
             "raw": raw,
         })
+    first_values = entries[0]["values"]
+    first_ns = first_values.get("timestamp_ns")
+    for entry in entries[1:]:
+        entry_values = entry["values"]
+        entry_ns = entry_values.get("timestamp_ns")
+        if entry_ns != first_ns:
+            raise ValueError("lidar ring timestamps do not match")
+        if first_ns is None and entry_values["timestamp"] != first_values["timestamp"]:
+            raise ValueError("lidar ring timestamps do not match")
     return entries
 
 
@@ -576,7 +585,13 @@ def publish_lidar_ring_scans(
     timestamp_ns: int | None = None,
 ) -> None:
     """Publish optional low/high LaserScan views for debugging and compatibility."""
-    for entry in lidar_ring_entries(result):
+    entries = lidar_ring_entries(result)
+    common_ns = (
+        timestamp_ns
+        if timestamp_ns is not None
+        else entries[0]["values"].get("timestamp_ns")
+    )
+    for entry in entries:
         name = entry["name"]
         if name == "low":
             publisher = lidar_low_publisher
@@ -589,7 +604,7 @@ def publish_lidar_ring_scans(
         publish_lidar_scan(
             {"lidarScan": entry["raw"]},
             publisher=publisher,
-            timestamp_ns=timestamp_ns,
+            timestamp_ns=common_ns,
         )
 
 
@@ -1049,7 +1064,15 @@ def configured_lidar_ray_count(config: dict[str, Any]) -> int:
     ))
     if isinstance(raw, bool):
         raise ValueError("lidar_ray_count must be an integer from 16 through 1440")
-    value = int(raw)
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, str):
+        try:
+            value = int(raw.strip())
+        except ValueError as exc:
+            raise ValueError("lidar_ray_count must be an integer from 16 through 1440") from exc
+    else:
+        raise ValueError("lidar_ray_count must be an integer from 16 through 1440")
     if value < 16 or value > 1440:
         raise ValueError("lidar_ray_count must be from 16 through 1440")
     return value
@@ -1069,16 +1092,25 @@ def configured_lidar_rings(config: dict[str, Any]) -> tuple[dict[str, object], .
     for index, item in enumerate(raw):
         if not isinstance(item, dict):
             raise ValueError(f"lidar_rings[{index}] must be an object")
-        name = str(item.get("name") or "").strip()
+        raw_name = item.get("name")
+        if not isinstance(raw_name, str):
+            raise ValueError(f"lidar_rings[{index}].name must be a non-empty string")
+        name = raw_name.strip()
         if not name:
             raise ValueError(f"lidar_rings[{index}].name must be non-empty")
         if name in names:
             raise ValueError(f"lidar_rings names must be unique ({name!r})")
         if "height_m" not in item:
             raise ValueError(f"lidar_rings[{index}].height_m is required")
-        if isinstance(item["height_m"], bool):
-            raise ValueError(f"lidar_rings[{index}].height_m must be a number")
-        height = float(item["height_m"])
+        raw_height = item["height_m"]
+        if isinstance(raw_height, bool) or raw_height is None:
+            raise ValueError(f"lidar_rings[{index}].height_m must be a finite number within [0, 3]")
+        try:
+            height = float(raw_height)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"lidar_rings[{index}].height_m must be a finite number within [0, 3]",
+            ) from exc
         if not math.isfinite(height) or not 0.0 <= height <= 3.0:
             raise ValueError(f"lidar_rings[{index}].height_m must be within [0, 3]")
         names.add(name)
@@ -1092,9 +1124,12 @@ def configured_lidar_range(config: dict[str, Any]) -> float:
         "RBNX_MINECRAFT_LIDAR_RANGE_MAX",
         "16.0",
     ))
-    if isinstance(raw, bool):
+    if isinstance(raw, bool) or raw is None:
         raise ValueError("lidar_range_max must be finite and from 1 through 64")
-    value = float(raw)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("lidar_range_max must be finite and from 1 through 64") from exc
     if not math.isfinite(value) or not 1.0 <= value <= 64.0:
         raise ValueError("lidar_range_max must be finite and from 1 through 64")
     return value
