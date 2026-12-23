@@ -1723,6 +1723,8 @@ REGISTRY_NAME = re.compile(r"^[a-z0-9_.-]+:[a-z0-9_./-]+$")
 ACTION_REQUEST_TIMEOUT_SEC = 30.0
 BREAKABLE_BLOCKS = frozenset(("minecraft:dirt", "minecraft:crafting_table"))
 SEMANTIC_BLOCK_LABELS = frozenset((
+    "robonix_minecraft:elevator_controller",
+    "robonix_minecraft:redstone_io",
     "minecraft:iron_door",
     "minecraft:chest",
     "minecraft:trapped_chest",

@@ -1,0 +1,6 @@
+{
+  "itemGroup.robonix_minecraft.robonix": "Robonix 专用",
+  "block.robonix_minecraft.elevator_controller": "Robonix 电梯控制器",
+  "block.robonix_minecraft.redstone_io": "Robonix 通用红石 I/O 模块",
+  "block.robonix_minecraft.elevator_station": "Robonix 可复用电梯层站基座"
+}

@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 import net.minecraft.client.Minecraft;
+import net.minecraft.core.BlockPos;
 
 /** Serves the confirmed loopback JSON-lines command interface. */
 public final class LocalCommandServer implements AutoCloseable {
@@ -229,6 +230,26 @@ public final class LocalCommandServer implements AutoCloseable {
                     request.has("degrees") ? request.get("degrees").getAsDouble() : 0.0,
                     request.has("pitch_degrees") ? request.get("pitch_degrees").getAsDouble() : 0.0);
             case "stop" -> control.stop();
+            case "elevator_controller_get", "elevator_controller_set" -> ControllerClient.execute(
+                    requiredString(request, "dimension"),
+                    new BlockPos(requiredInt(request, "x"), requiredInt(request, "y"), requiredInt(request, "z")),
+                    command.equals("elevator_controller_set") ? requiredBoolean(request, "powered") : null,
+                    doorPositions(request),
+                    request.has("door_region") ? DoorRegion.parse(request.getAsJsonObject("door_region")) : null);
+            case "redstone_io_get", "redstone_io_set", "redstone_read" -> {
+                String dimension = RedstoneIoProtocol.parseOptionalDimension(request);
+                BlockPos pos = new BlockPos(
+                        requiredInt(request, "x"), requiredInt(request, "y"), requiredInt(request, "z"));
+                RedstoneIoProtocol.Op op = switch (command) {
+                    case "redstone_io_get" -> RedstoneIoProtocol.Op.IO_GET;
+                    case "redstone_io_set" -> RedstoneIoProtocol.Op.IO_SET;
+                    case "redstone_read" -> RedstoneIoProtocol.Op.READ;
+                    default -> throw new IllegalArgumentException("unsupported redstone command: " + command);
+                };
+                int power = op == RedstoneIoProtocol.Op.IO_SET
+                        ? RedstoneIoProtocol.parsePowerRequest(request) : -1;
+                yield RedstoneIoClient.execute(op, dimension, pos, power);
+            }
             case "inventory" -> actions.inventory();
             case "select_inventory_item" -> actions.selectInventoryItem(
                     requiredString(request, "item"));
@@ -297,6 +318,18 @@ public final class LocalCommandServer implements AutoCloseable {
             default -> CompletableFuture.failedFuture(
                     new IllegalArgumentException("unsupported command: " + command));
         };
+    }
+
+    private static List<BlockPos> doorPositions(JsonObject request) {
+        if (!request.has("doors")) return List.of();
+        var values = request.getAsJsonArray("doors");
+        if (values.size() > 16) throw new IllegalArgumentException("at most 16 door blocks may be observed");
+        var positions = new java.util.ArrayList<BlockPos>();
+        for (var value : values) {
+            var position = value.getAsJsonObject();
+            positions.add(new BlockPos(requiredInt(position, "x"), requiredInt(position, "y"), requiredInt(position, "z")));
+        }
+        return List.copyOf(positions);
     }
 
     /** Run one small world query on the client thread. */
