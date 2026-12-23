@@ -3,7 +3,24 @@
 set -euo pipefail
 
 PKG_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-JAVA17_HOME="${JAVA17_HOME:-$HOME/.local/share/jdks/jdk-17.0.19+10}"
+probe_java17() {
+  if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ]; then
+    local major
+    major="$("$JAVA_HOME/bin/java" -version 2>&1 | sed -n 's/.*version "\([0-9]*\).*/\1/p' | head -n 1)"
+    if [ "$major" = "17" ]; then
+      printf '%s\n' "$JAVA_HOME"
+      return 0
+    fi
+  fi
+  for candidate in /usr/lib/jvm/java-17* "$HOME/.local/share/jdks/jdk-17.0.19+10"; do
+    if [ -x "$candidate/bin/java" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+JAVA17_HOME="${JAVA17_HOME:-$(probe_java17 || true)}"
 MC_HOST="${MC_HOST:-127.0.0.1}"
 MC_PORT="${MC_PORT:-25565}"
 MC_USERNAME="${MC_USERNAME:-robonix_agent}"
@@ -11,8 +28,8 @@ MC_CLIENT_WIDTH="${MC_CLIENT_WIDTH:-1280}"
 MC_CLIENT_HEIGHT="${MC_CLIENT_HEIGHT:-720}"
 MC_OPTIONS_FILE="$PKG_ROOT/run/options.txt"
 
-if [ ! -x "$JAVA17_HOME/bin/java" ]; then
-  echo "[minecraft-mod/client] JDK 17 not found: $JAVA17_HOME" >&2
+if [ -z "$JAVA17_HOME" ] || [ ! -x "$JAVA17_HOME/bin/java" ]; then
+  echo "[minecraft-mod/client] JDK 17 not found; set JAVA17_HOME" >&2
   exit 1
 fi
 if [ -z "${DISPLAY:-}" ]; then
@@ -48,22 +65,32 @@ export JAVA_HOME="$JAVA17_HOME"
 export PATH="$JAVA_HOME/bin:$PATH"
 export XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
 
-# Skip Minecraft's first-run accessibility screen so Quick Play can connect.
+# Keep an unattended client rendering when its virtual window has no focus.
+# Also skip the first-run accessibility screen so Quick Play can connect.
 mkdir -p "$PKG_ROOT/run"
 if [ -f "$MC_OPTIONS_FILE" ]; then
   awk '
-    BEGIN { found = 0 }
-    /^onboardAccessibility:/ {
-      if (!found) print "onboardAccessibility:false"
-      found = 1
-      next
+    BEGIN {
+      values["onboardAccessibility"] = "false"
+      values["pauseOnLostFocus"] = "false"
+      values["fullscreen"] = "false"
+    }
+    {
+      split($0, fields, ":")
+      key = fields[1]
+      if (key in values) {
+        if (!seen[key]++) print key ":" values[key]
+        next
+      }
     }
     { print }
-    END { if (!found) print "onboardAccessibility:false" }
+    END {
+      for (key in values) if (!seen[key]) print key ":" values[key]
+    }
   ' "$MC_OPTIONS_FILE" >"$MC_OPTIONS_FILE.tmp"
   mv "$MC_OPTIONS_FILE.tmp" "$MC_OPTIONS_FILE"
 else
-  printf '%s\n' 'onboardAccessibility:false' >"$MC_OPTIONS_FILE"
+  printf '%s\n' 'onboardAccessibility:false' 'pauseOnLostFocus:false' 'fullscreen:false' >"$MC_OPTIONS_FILE"
 fi
 
 echo "[minecraft-mod/client] starting $MC_USERNAME on $MC_HOST:$MC_PORT via $DISPLAY"

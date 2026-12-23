@@ -5,9 +5,11 @@ set -euo pipefail
 PKG_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VENV="$PKG_ROOT/rbnx-build/codegen-venv"
 USE_NVIDIA="${RBNX_MINECRAFT_USE_NVIDIA:-0}"
+CHAT_ENABLED="${RBNX_MINECRAFT_CHAT_ENABLED:-0}"
 CLIENT_PID=""
 PROVIDER_PID=""
 VIEWER_PID=""
+CHAT_PID=""
 if [ ! -x "$VENV/bin/python3" ] || ! "$VENV/bin/python3" -c 'import grpc' >/dev/null 2>&1; then
   bash "$PKG_ROOT/scripts/build.sh"
 fi
@@ -29,10 +31,14 @@ set +u
 source "$ROS_SETUP"
 set -u
 
-export PYTHONPATH="$(rbnx path robonix-api):$PKG_ROOT:${PYTHONPATH:-}"
+export PYTHONPATH="$(rbnx path robonix-api):$PKG_ROOT:$PKG_ROOT/rbnx-build/codegen/proto_gen:$PKG_ROOT/rbnx-build/codegen/robonix_mcp_types:${PYTHONPATH:-}"
 
 if [ "$USE_NVIDIA" != "0" ] && [ "$USE_NVIDIA" != "1" ]; then
   echo "[minecraft-mod] RBNX_MINECRAFT_USE_NVIDIA must be 0 or 1" >&2
+  exit 1
+fi
+if [ "$CHAT_ENABLED" != "0" ] && [ "$CHAT_ENABLED" != "1" ]; then
+  echo "[minecraft-mod] RBNX_MINECRAFT_CHAT_ENABLED must be 0 or 1" >&2
   exit 1
 fi
 
@@ -51,9 +57,8 @@ stop_client_launcher() {
   ACTIVE_LAUNCH_PID=""
 }
 
-# Attempts NVIDIA when requested. Exit status 78 means rendering setup failed,
-# so only that status falls back to the inherited DISPLAY; Minecraft and
-# server failures propagate without starting a second client.
+# A requested off-screen display must stay off-screen even if setup fails.
+# Propagate the failure instead of opening a client on the developer's desktop.
 run_client() {
   local status
   ACTIVE_LAUNCH_PID=""
@@ -70,10 +75,10 @@ run_client() {
       status=$?
     fi
     ACTIVE_LAUNCH_PID=""
-    if [ "$status" -ne 78 ]; then
-      return "$status"
+    if [ "$status" -eq 78 ]; then
+      echo "[minecraft-mod] off-screen NVIDIA setup failed; check the display launcher output" >&2
     fi
-    echo "[minecraft-mod] NVIDIA rendering setup failed; falling back to DISPLAY=${DISPLAY:-<unset>}"
+    return "$status"
   fi
 
   ACTIVE_LAUNCH_IS_GROUP=1
@@ -104,6 +109,10 @@ cleanup() {
     kill -TERM "$VIEWER_PID" 2>/dev/null || true
     wait "$VIEWER_PID" 2>/dev/null || true
   fi
+  if [ -n "$CHAT_PID" ] && kill -0 "$CHAT_PID" 2>/dev/null; then
+    kill -TERM "$CHAT_PID" 2>/dev/null || true
+    wait "$CHAT_PID" 2>/dev/null || true
+  fi
 }
 
 trap cleanup EXIT
@@ -121,6 +130,12 @@ fi
 
 "$VENV/bin/python3" "$PKG_ROOT/scripts/viewer.py" &
 VIEWER_PID=$!
+# Chat bridge is an opt-in, non-fatal companion process: its exit must not stop
+# the driver, viewer, or Minecraft client, though cleanup() terminates it on shutdown.
+if [ "$CHAT_ENABLED" = "1" ]; then
+  "$VENV/bin/python3" -m minecraft_chat_bridge.bridge &
+  CHAT_PID=$!
+fi
 "$VENV/bin/python3" -m minecraft_mod_driver.driver &
 PROVIDER_PID=$!
 
