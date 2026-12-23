@@ -90,3 +90,15 @@ For `object_id`-based actions, first call `robonix/system/scene/list_objects` (o
 - For `*_at_point` / `aim_at_odom_point` actions, supply sensor-estimated points in world-aligned `minecraft_odom`.
 
 The Mod binds its local command interface to loopback (`127.0.0.1:25576` by default). The Python provider does not launch or stop the Minecraft client.
+
+## Outdoor Manifest Profile (`package_manifest.outdoor.yaml`)
+
+When deploying with `package_manifest.outdoor.yaml`, the same `minecraft_mod` provider additionally declares:
+
+- `robonix/primitive/lidar/lidar_rings` (`capabilities/lidar/lidar_rings.v1.toml`, `sensor_msgs/msg/PointCloud2`)
+- `robonix/primitive/lidar/lidar_low` (`capabilities/lidar/lidar_low.v1.toml`, `sensor_msgs/msg/LaserScan`)
+- `robonix/primitive/lidar/lidar_high` (`capabilities/lidar/lidar_high.v1.toml`, `sensor_msgs/msg/LaserScan`)
+- `robonix/primitive/gnss/rtk_fix` (`capabilities/gnss/rtk_fix.v1.toml`, `geometry_msgs/msg/PoseWithCovarianceStamped` in `rtk_frame_id`, default `minecraft_rtk`)
+- `robonix/primitive/gnss/rtk_status` (`capabilities/gnss/rtk_status.v1.toml`, `std_msgs/msg/String` JSON link status)
+
+When `use_sim_time=true`, `rtk_fix` headers preserve exact integer `simTimeNanos` and fail closed if missing.

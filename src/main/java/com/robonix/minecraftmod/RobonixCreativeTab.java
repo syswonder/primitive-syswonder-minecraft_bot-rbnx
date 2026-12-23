@@ -24,6 +24,10 @@ public final class RobonixCreativeTab {
                         output.accept(ElevatorControllerRegistry.ELEVATOR_STATION_ITEM.get());
                         output.accept(ElevatorControllerRegistry.CONTROLLER_ITEM.get());
                         output.accept(RedstoneIoRegistry.REDSTONE_IO_ITEM.get());
+                        output.accept(RtkRegistry.RTK_BASE_STATION_ITEM.get());
+                        output.accept(RtkRegistry.RTK_MAPPER.get());
+                        output.accept(RtkRegistry.INDOOR_MAPPER.get());
+                        output.accept(RtkRegistry.FIDUCIAL_MARKER_ITEM.get());
                     })
                     .build());
 

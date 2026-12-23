@@ -3,6 +3,7 @@ package com.robonix.minecraftmod;
 
 import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
 import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.event.level.LevelEvent;
 
 /** Keeps client-only classes out of dedicated-server class loading. */
 public final class ClientBootstrap {
@@ -30,6 +31,13 @@ public final class ClientBootstrap {
                 (ClientPlayerNetworkEvent.LoggingOut event) -> {
                     ControllerClient.clear();
                     RedstoneIoClient.clear();
+                    RtkClientCache.clear();
+                });
+        MinecraftForge.EVENT_BUS.addListener(
+                (LevelEvent.Unload event) -> {
+                    if (event.getLevel().isClientSide()) {
+                        RtkClientCache.clear();
+                    }
                 });
         server.start();
 

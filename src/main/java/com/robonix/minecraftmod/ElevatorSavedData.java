@@ -191,6 +191,67 @@ public final class ElevatorSavedData extends SavedData {
             return obj;
         }
 
+        /**
+         * Offline survey geometry emitted when a builder right-clicks this floor's
+         * elevator_station while holding `robonix_minecraft:indoor_mapper`.
+         * Saved into the offline floor map so robot runtime needs zero coord queries.
+         */
+        public JsonObject floorSurveyExtraJson(FloorStop stop) {
+            int fy = stop.floorY();
+            // Usable cabin interior: d in [2 .. 1 + depth] (strictly excluding d=1 glass door)
+            double[] cabinBox = enuBox(2, 1 + depth, minLateral(), maxLateral(), fy);
+            // Doorway region: d in [0 .. 1] (landing door + cabin glass door)
+            double[] doorBox = enuBox(0, 1, minLateral(), maxLateral(), fy);
+            // Safe cabin center in ENU
+            double cabinX = 0.5 * (cabinBox[0] + cabinBox[1]);
+            double cabinY = 0.5 * (cabinBox[2] + cabinBox[3]);
+            // Waiting point outside the landing door (~1.3 m clear of outer door face)
+            double waitMcX = anchorX + 0.5 - 1.8 * facing.getStepX();
+            double waitMcZ = anchorZ + 0.5 - 1.8 * facing.getStepZ();
+            double doorX = waitMcX;
+            double doorY = -waitMcZ;
+
+            JsonObject obj = new JsonObject();
+            obj.addProperty("elevator_id", id);
+            obj.addProperty("floor_label", stop.label);
+            obj.addProperty("facing", facing.getName());
+            obj.addProperty("elevation_y", fy);
+            obj.addProperty("door_x", Math.round(doorX * 1000.0) / 1000.0);
+            obj.addProperty("door_y", Math.round(doorY * 1000.0) / 1000.0);
+            obj.addProperty("cabin_x", Math.round(cabinX * 1000.0) / 1000.0);
+            obj.addProperty("cabin_y", Math.round(cabinY * 1000.0) / 1000.0);
+
+            JsonArray cArr = new JsonArray();
+            for (double v : cabinBox) {
+                cArr.add(Math.round(v * 1000.0) / 1000.0);
+            }
+            obj.add("cabin_bounds_enu", cArr);
+
+            JsonArray dArr = new JsonArray();
+            for (double v : doorBox) {
+                dArr.add(Math.round(v * 1000.0) / 1000.0);
+            }
+            obj.add("door_bounds_enu", dArr);
+
+            JsonArray floorArr = new JsonArray();
+            for (FloorStop f : floors) {
+                floorArr.add(f.label);
+            }
+            obj.add("floors", floorArr);
+            return obj;
+        }
+
+        private double[] enuBox(int dMin, int dMax, int lMin, int lMax, int y) {
+            BlockPos a = localPos(dMin, lMin, y);
+            BlockPos b = localPos(dMax, lMax, y);
+            int minX = Math.min(a.getX(), b.getX());
+            int maxX = Math.max(a.getX(), b.getX());
+            int minZ = Math.min(a.getZ(), b.getZ());
+            int maxZ = Math.max(a.getZ(), b.getZ());
+            // Inclusive MC blocks [minX..maxX], [minZ..maxZ] -> continuous ENU [minX, maxX+1], [-(maxZ+1), -minZ]
+            return new double[] {minX, maxX + 1.0, -(maxZ + 1.0), -minZ};
+        }
+
         private static String normalizeToken(String raw) {
             return raw.trim().toLowerCase(Locale.ROOT).replaceAll("[\\s_\\-·]+", "");
         }

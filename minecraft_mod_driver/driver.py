@@ -54,6 +54,8 @@ lidar_publisher = None
 lidar_rings_publisher = None
 lidar_low_publisher = None
 lidar_high_publisher = None
+rtk_fix_publisher = None
+rtk_status_publisher = None
 clock_publisher = None
 ground_truth_publisher = None
 odom_transform_broadcaster = None
@@ -62,11 +64,13 @@ cmd_vel_subscription = None
 camera_stream_stop = threading.Event()
 odom_stream_stop = threading.Event()
 lidar_stream_stop = threading.Event()
+rtk_stream_stop = threading.Event()
 clock_stream_stop = threading.Event()
 cmd_vel_bridge_stop = threading.Event()
 camera_stream_thread: threading.Thread | None = None
 odom_stream_thread: threading.Thread | None = None
 lidar_stream_thread: threading.Thread | None = None
+rtk_stream_thread: threading.Thread | None = None
 clock_stream_thread: threading.Thread | None = None
 cmd_vel_bridge_thread: threading.Thread | None = None
 camera_lifecycle_lock = threading.Lock()
@@ -74,6 +78,7 @@ chassis_lifecycle_lock = threading.Lock()
 camera_worker_lock = threading.Lock()
 odom_worker_lock = threading.Lock()
 lidar_worker_lock = threading.Lock()
+rtk_worker_lock = threading.Lock()
 clock_worker_lock = threading.Lock()
 cmd_vel_worker_lock = threading.Lock()
 cmd_vel_state_lock = threading.Lock()
@@ -111,6 +116,13 @@ lidar_rings: tuple[dict[str, object], ...] = ()
 lidar_rings_topic = "/minecraft/lidar/points"
 lidar_low_topic = "/minecraft/lidar/scan_low"
 lidar_high_topic = "/minecraft/lidar/scan_high"
+rtk_enabled = False
+rtk_topic = "/minecraft/gnss/rtk_fix"
+rtk_status_topic = "/minecraft/gnss/rtk_status"
+rtk_frame_id = "minecraft_rtk"
+rtk_stream_hz = 5.0
+rtk_max_range_m = 256.0
+rtk_noise_enabled = True
 WORLD_ENU_FRAME_ID = "minecraft_world_enu"
 odom_frame_id = "minecraft_odom"
 odom_relative_origin = False
@@ -1371,6 +1383,168 @@ def cmd_vel_payload(
         "duration_ms": round(duration_sec * 1000),
         "auto_step_jump": bool(step_flag),
     }
+
+
+def configured_rtk(config: dict[str, Any]) -> tuple[bool, str, str, str, float, float, bool]:
+    """Validate optional simulated RTK GNSS streaming settings."""
+    raw_enabled = config.get("rtk_enabled", False)
+    if not isinstance(raw_enabled, bool):
+        raise ValueError("rtk_enabled must be a boolean")
+    raw_topic = config.get(
+        "rtk_topic",
+        os.environ.get("RBNX_MINECRAFT_RTK_TOPIC", "/minecraft/gnss/rtk_fix"),
+    )
+    raw_status = config.get(
+        "rtk_status_topic",
+        os.environ.get("RBNX_MINECRAFT_RTK_STATUS_TOPIC", "/minecraft/gnss/rtk_status"),
+    )
+    raw_frame = config.get(
+        "rtk_frame_id",
+        os.environ.get("RBNX_MINECRAFT_RTK_FRAME_ID", "minecraft_rtk"),
+    )
+    if not isinstance(raw_topic, str) or not isinstance(raw_status, str):
+        raise ValueError("rtk_topic and rtk_status_topic must be strings starting with '/'")
+    if not isinstance(raw_frame, str):
+        raise ValueError("rtk_frame_id must be a non-empty string")
+    topic = raw_topic.strip()
+    status_topic = raw_status.strip()
+    frame_id = raw_frame.strip()
+    if not topic.startswith("/") or not status_topic.startswith("/"):
+        raise ValueError("rtk_topic and rtk_status_topic must start with '/'")
+    if not frame_id:
+        raise ValueError("rtk_frame_id must be non-empty")
+    raw_hz = config.get("rtk_stream_hz", 5.0)
+    if isinstance(raw_hz, bool) or raw_hz is None:
+        raise ValueError("rtk_stream_hz must be finite and within [0.5, 20]")
+    try:
+        hz = float(raw_hz)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("rtk_stream_hz must be finite and within [0.5, 20]") from exc
+    if not math.isfinite(hz) or not 0.5 <= hz <= 20.0:
+        raise ValueError("rtk_stream_hz must be finite and within [0.5, 20]")
+    raw_range = config.get("rtk_max_range_m", 256.0)
+    if isinstance(raw_range, bool) or raw_range is None:
+        raise ValueError("rtk_max_range_m must be finite and within [10, 4096]")
+    try:
+        max_range = float(raw_range)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("rtk_max_range_m must be finite and within [10, 4096]") from exc
+    if not math.isfinite(max_range) or not 10.0 <= max_range <= 4096.0:
+        raise ValueError("rtk_max_range_m must be finite and within [10, 4096]")
+    noise = config.get("rtk_noise_enabled", True)
+    if not isinstance(noise, bool):
+        raise ValueError("rtk_noise_enabled must be a boolean")
+    return raw_enabled, topic, status_topic, frame_id, hz, max_range, noise
+
+
+def publish_rtk_fix(result: dict[str, Any]) -> None:
+    """Publish one simulated RTK fix (PoseWithCovarianceStamped) and status JSON."""
+    fix = result.get("rtkFix")
+    if not isinstance(fix, dict):
+        raise ValueError("rtk_fix response is missing rtkFix")
+    sim_ns = capture_timestamp_ns(result)
+    if rtk_status_publisher is not None:
+        from std_msgs.msg import String  # type: ignore
+
+        payload: dict[str, Any] = {
+            "valid": bool(fix.get("valid", False)),
+            "fix_type": str(fix.get("fix_type", "NO_FIX")),
+            "fix_code": int(fix.get("fix_code", 0)),
+            "sigma_xy": float(fix.get("sigma_xy", 999.0)),
+            "sigma_z": float(fix.get("sigma_z", 999.0)),
+            "sky_visibility": float(fix.get("sky_visibility", 0.0)),
+            "num_sats": int(fix.get("num_sats", 0)),
+            "base_id": str(fix.get("base_id", "")),
+            "base_distance_m": float(fix.get("base_distance_m", -1.0)),
+            "station_count": int(fix.get("station_count", 0)),
+            "frame_id": rtk_frame_id,
+            "timestamp": float(fix.get("timestamp", 0.0)),
+        }
+        if sim_ns is not None:
+            payload["sim_time_nanos"] = sim_ns
+        rtk_status_publisher.publish(String(data=json.dumps(payload, separators=(",", ":"))))
+
+    if rtk_fix_publisher is None or not bool(fix.get("valid", False)):
+        return
+    from geometry_msgs.msg import PoseWithCovarianceStamped  # type: ignore
+
+    east = float(fix["east"])
+    north = float(fix["north"])
+    up = float(fix["up"])
+    yaw = float(fix.get("yaw", 0.0))
+    sigma_xy = float(fix.get("sigma_xy", 0.05))
+    sigma_z = float(fix.get("sigma_z", 0.10))
+    if not all(math.isfinite(val) for val in (east, north, up, yaw, sigma_xy, sigma_z)):
+        raise ValueError("rtk_fix pose and covariance fields must be finite")
+    if sim_ns is not None:
+        sec, nanosec = split_timestamp_ns(sim_ns)
+    else:
+        sec, nanosec = split_timestamp(time.time())
+    msg = PoseWithCovarianceStamped()
+    msg.header.stamp.sec = sec
+    msg.header.stamp.nanosec = nanosec
+    msg.header.frame_id = rtk_frame_id
+    msg.pose.pose.position.x = east
+    msg.pose.pose.position.y = north
+    msg.pose.pose.position.z = up
+    msg.pose.pose.orientation.x = 0.0
+    msg.pose.pose.orientation.y = 0.0
+    msg.pose.pose.orientation.z = math.sin(yaw / 2.0)
+    msg.pose.pose.orientation.w = math.cos(yaw / 2.0)
+    var_xy = max(1e-6, sigma_xy ** 2)
+    var_z = max(1e-6, sigma_z ** 2)
+    cov = [0.0] * 36
+    cov[0] = var_xy
+    cov[7] = var_xy
+    cov[14] = var_z
+    cov[35] = 0.05
+    msg.pose.covariance = cov
+    rtk_fix_publisher.publish(msg)
+
+
+def rtk_stream_loop() -> None:
+    """Poll the Forge client for simulated onboard RTK GNSS fixes."""
+    interval = 1.0 / max(0.5, rtk_stream_hz)
+    while not rtk_stream_stop.is_set():
+        started = time.monotonic()
+        try:
+            result = client.request({
+                "cmd": "rtk_fix",
+                "max_range_m": rtk_max_range_m,
+                "noise_enabled": rtk_noise_enabled,
+            })
+            publish_rtk_fix(result)
+        except Exception as exc:  # noqa: BLE001
+            log_stream_error("rtk", exc)
+        rtk_stream_stop.wait(max(0.0, interval - (time.monotonic() - started)))
+
+
+def start_rtk_stream() -> None:
+    """Start the onboard RTK GNSS publisher worker when enabled."""
+    global rtk_stream_thread
+    if not rtk_enabled:
+        return
+    with rtk_worker_lock:
+        if rtk_stream_thread is not None and rtk_stream_thread.is_alive():
+            return
+        rtk_stream_stop.clear()
+        rtk_stream_thread = threading.Thread(
+            target=rtk_stream_loop,
+            name="minecraft-rtk-stream",
+            daemon=True,
+        )
+        rtk_stream_thread.start()
+
+
+def stop_rtk_stream() -> bool:
+    """Stop the onboard RTK GNSS worker cleanly."""
+    with rtk_worker_lock:
+        rtk_stream_stop.set()
+        worker = rtk_stream_thread
+        if worker is None or worker is threading.current_thread():
+            return True
+        worker.join(timeout=client.timeout + 1.0)
+        return not worker.is_alive()
 
 
 def receive_cmd_vel(message: Any) -> None:
@@ -2832,6 +3006,9 @@ def initialize_camera(config: dict[str, Any]):
     global rgb_publisher, depth_publisher, extrinsics_publisher, intrinsics_publisher
     global objects_publisher, lidar_publisher, clock_publisher, use_sim_time
     global lidar_rings_publisher, lidar_low_publisher, lidar_high_publisher
+    global rtk_fix_publisher, rtk_status_publisher
+    global rtk_enabled, rtk_topic, rtk_status_topic, rtk_frame_id
+    global rtk_stream_hz, rtk_max_range_m, rtk_noise_enabled
     global lidar_rings, lidar_stream_hz, lidar_ray_count, lidar_range_max
     global lidar_frame_id, lidar_topic, lidar_rings_topic, lidar_low_topic, lidar_high_topic
     global camera_transform_broadcaster
@@ -2862,7 +3039,7 @@ def initialize_camera(config: dict[str, Any]):
     if any(publisher is not None for publisher in camera_publishers):
         return Err("camera publisher initialization is incomplete; restart the provider")
     try:
-        from geometry_msgs.msg import TransformStamped  # type: ignore
+        from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped  # type: ignore
         from sensor_msgs.msg import CameraInfo, Image as RosImage, LaserScan, PointCloud2  # type: ignore
         from std_msgs.msg import String  # type: ignore
 
@@ -2872,6 +3049,15 @@ def initialize_camera(config: dict[str, Any]):
         lidar_ray_count = configured_lidar_ray_count(config)
         lidar_range_max = configured_lidar_range(config)
         lidar_rings = configured_lidar_rings(config)
+        (
+            rtk_enabled,
+            rtk_topic,
+            rtk_status_topic,
+            rtk_frame_id,
+            rtk_stream_hz,
+            rtk_max_range_m,
+            rtk_noise_enabled,
+        ) = configured_rtk(config)
         use_sim_time = configured_use_sim_time(config)
         (
             route_inspection_half_width_m,
@@ -2987,6 +3173,19 @@ def initialize_camera(config: dict[str, Any]):
                     msg_type=LaserScan,
                     qos="best_effort",
                 )
+        if rtk_enabled:
+            rtk_fix_publisher = minecraft_mod.create_publisher(
+                "robonix/primitive/gnss/rtk_fix",
+                topic=rtk_topic,
+                msg_type=PoseWithCovarianceStamped,
+                qos="best_effort",
+            )
+            rtk_status_publisher = minecraft_mod.create_publisher(
+                "robonix/primitive/gnss/rtk_status",
+                topic=rtk_status_topic,
+                msg_type=String,
+                qos="reliable",
+            )
         from tf2_ros import TransformBroadcaster  # type: ignore
 
         camera_transform_broadcaster = TransformBroadcaster(
@@ -3021,7 +3220,9 @@ def activate_camera():
             extrinsics_publisher,
             intrinsics_publisher,
             lidar_publisher,
-        )) or (use_sim_time and clock_publisher is None):
+        )) or (use_sim_time and clock_publisher is None) or (
+            rtk_enabled and (rtk_fix_publisher is None or rtk_status_publisher is None)
+        ):
             return Err("camera and lidar streams are not initialized")
         try:
             start_clock_stream()
@@ -3033,9 +3234,11 @@ def activate_camera():
                 return chassis_result
             start_camera_stream()
             start_lidar_stream()
+            start_rtk_stream()
         except Exception as exc:  # noqa: BLE001
             camera_stopped = stop_camera_stream()
             lidar_stopped = stop_lidar_stream()
+            rtk_stopped = stop_rtk_stream()
             rollback = deactivate_chassis()
             clock_stopped = stop_clock_stream()
             detail = f"camera stream activation failed: {exc}"
@@ -3043,6 +3246,8 @@ def activate_camera():
                 detail += "; camera worker rollback timed out"
             if not lidar_stopped:
                 detail += "; lidar worker rollback timed out"
+            if not rtk_stopped:
+                detail += "; rtk worker rollback timed out"
             if isinstance(rollback, Err):
                 detail += f"; chassis rollback failed: {rollback.message}"
             if not clock_stopped:
@@ -3057,12 +3262,15 @@ def deactivate_camera():
     with camera_lifecycle_lock:
         camera_stopped = stop_camera_stream()
         lidar_stopped = stop_lidar_stream()
+        rtk_stopped = stop_rtk_stream()
         chassis_result = deactivate_chassis()
         clock_stopped = stop_clock_stream()
     if not camera_stopped:
         return Err("camera stream worker did not stop before timeout")
     if not lidar_stopped:
         return Err("lidar stream worker did not stop before timeout")
+    if not rtk_stopped:
+        return Err("rtk stream worker did not stop before timeout")
     if isinstance(chassis_result, Err):
         return chassis_result
     if not clock_stopped:
@@ -3076,12 +3284,15 @@ def shutdown_camera():
     with camera_lifecycle_lock:
         camera_stopped = stop_camera_stream()
         lidar_stopped = stop_lidar_stream()
+        rtk_stopped = stop_rtk_stream()
         chassis_result = shutdown_chassis()
         clock_stopped = stop_clock_stream()
     if not camera_stopped:
         return Err("camera stream worker did not stop before timeout")
     if not lidar_stopped:
         return Err("lidar stream worker did not stop before timeout")
+    if not rtk_stopped:
+        return Err("rtk stream worker did not stop before timeout")
     if isinstance(chassis_result, Err):
         return chassis_result
     if not clock_stopped:
