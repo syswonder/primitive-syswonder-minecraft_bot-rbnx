@@ -355,11 +355,13 @@ public final class LocalCommandServer implements AutoCloseable {
             }
             String dim = minecraft.level.dimension().location().toString();
             var stations = RtkClientCache.stationsFor(dim);
-            double ts = minecraft.level.getGameTime() / 20.0;
+            long captureNanos = simulationClock.capture(minecraft).simTimeNanos();
             var fix = RtkPhysics.computeFix(
-                    minecraft.level, minecraft.player, stations, maxRangeM, noiseEnabled, ts);
+                    minecraft.level, minecraft.player, stations, maxRangeM, noiseEnabled,
+                    captureNanos / 1_000_000_000.0);
             JsonObject result = new JsonObject();
             result.add("rtkFix", fix.toJson());
+            result.addProperty("simTimeNanos", captureNanos);
             result.addProperty("dimension", dim);
             return result;
         });

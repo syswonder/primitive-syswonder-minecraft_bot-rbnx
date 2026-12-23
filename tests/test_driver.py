@@ -180,6 +180,116 @@ class MinecraftModClientTest(unittest.TestCase):
         ]
         self.assertEqual(lifecycle_contracts, [])
 
+    def test_manifest_declares_twist_in_and_explicit_transports(self) -> None:
+        """Declare twist_in for continuous teleop and split optional outdoor contracts."""
+        pkg_root = Path(__file__).resolve().parents[1]
+        outdoor_only = {
+            "robonix/primitive/lidar/lidar_rings",
+            "robonix/primitive/lidar/lidar_low",
+            "robonix/primitive/lidar/lidar_high",
+            "robonix/primitive/gnss/rtk_fix",
+            "robonix/primitive/gnss/rtk_status",
+        }
+        for manifest_name, expect_outdoor in (
+            ("package_manifest.yaml", False),
+            ("package_manifest.outdoor.yaml", True),
+        ):
+            manifest = yaml.safe_load((pkg_root / manifest_name).read_text(encoding="utf-8"))
+            capabilities = manifest["capabilities"]
+            names = {capability["name"] for capability in capabilities}
+            for capability in capabilities:
+                self.assertTrue(
+                    capability.get("transport"),
+                    f"missing transport on {capability['name']} in {manifest_name}",
+                )
+                self.assertFalse(
+                    capability["name"].endswith("/driver"),
+                    f"unexpected legacy driver contract {capability['name']} in {manifest_name}",
+                )
+            twist_in = next(
+                capability
+                for capability in capabilities
+                if capability["name"] == "robonix/primitive/chassis/twist_in"
+            )
+            self.assertEqual(twist_in["transport"], "ros2")
+            if expect_outdoor:
+                self.assertTrue(outdoor_only.issubset(names))
+            else:
+                self.assertTrue(outdoor_only.isdisjoint(names))
+
+    def test_initialize_chassis_declares_twist_in_ros2_topic(self) -> None:
+        """Register robonix/primitive/chassis/twist_in with reliable QoS on cmd_vel_topic."""
+        fake_twist = type("FakeTwist", (), {})
+        fake_pose_stamped = type("FakePoseStamped", (), {})
+        fake_odometry = type("FakeOdometry", (), {})
+        geometry_msgs = ModuleType("geometry_msgs")
+        geometry_msgs_msg = ModuleType("geometry_msgs.msg")
+        geometry_msgs_msg.PoseStamped = fake_pose_stamped
+        geometry_msgs_msg.Twist = fake_twist
+        geometry_msgs.msg = geometry_msgs_msg
+        nav_msgs = ModuleType("nav_msgs")
+        nav_msgs_msg = ModuleType("nav_msgs.msg")
+        nav_msgs_msg.Odometry = fake_odometry
+        nav_msgs.msg = nav_msgs_msg
+        tf2_ros = ModuleType("tf2_ros")
+        tf2_ros.TransformBroadcaster = Mock(return_value=object())
+
+        fake_node = SimpleNamespace(
+            create_publisher=Mock(return_value=object()),
+            create_subscription=Mock(return_value=object()),
+        )
+        saved = (
+            driver.odom_publisher,
+            driver.odom_transform_broadcaster,
+            driver.cmd_vel_subscription,
+            driver.ground_truth_publisher,
+            driver.cmd_vel_topic,
+        )
+        try:
+            driver.odom_publisher = None
+            driver.odom_transform_broadcaster = None
+            driver.cmd_vel_subscription = None
+            driver.ground_truth_publisher = None
+            with patch.dict(
+                sys.modules,
+                {
+                    "geometry_msgs": geometry_msgs,
+                    "geometry_msgs.msg": geometry_msgs_msg,
+                    "nav_msgs": nav_msgs,
+                    "nav_msgs.msg": nav_msgs_msg,
+                    "tf2_ros": tf2_ros,
+                },
+            ), patch.object(
+                driver, "init_mod", return_value=driver.Ok()
+            ), patch.object(
+                driver.RosBackend, "get", return_value=SimpleNamespace(node=fake_node)
+            ), patch.object(
+                driver.minecraft_chassis, "create_publisher", return_value=object()
+            ), patch.object(
+                driver.minecraft_chassis, "declare_ros2_topic"
+            ) as declare_topic:
+                result = driver.initialize_chassis({"cmd_vel_topic": "/cmd_vel"})
+            self.assertIsInstance(result, driver.Ok)
+            fake_node.create_subscription.assert_called_once_with(
+                fake_twist,
+                "/cmd_vel",
+                driver.receive_cmd_vel,
+                10,
+            )
+            declare_topic.assert_called_once_with(
+                "robonix/primitive/chassis/twist_in",
+                "/cmd_vel",
+                qos="reliable",
+            )
+        finally:
+            (
+                driver.odom_publisher,
+                driver.odom_transform_broadcaster,
+                driver.cmd_vel_subscription,
+                driver.ground_truth_publisher,
+                driver.cmd_vel_topic,
+            ) = saved
+
     def test_legacy_deposit_prompt_forbids_scene_coordinate_conversion(self) -> None:
         """Keep the compatibility contract native and direct Scene callers to v2."""
         contract = (
@@ -2728,7 +2838,7 @@ class MinecraftModClientTest(unittest.TestCase):
         try:
             driver.rtk_fix_publisher = _FakePub(fix_msgs)
             driver.rtk_status_publisher = _FakePub(status_msgs)
-            with mock.patch.dict(
+            with mock.patch.object(driver, "use_sim_time", True), mock.patch.dict(
                 sys.modules,
                 {
                     "std_msgs": fake_std,
@@ -2763,6 +2873,7 @@ class MinecraftModClientTest(unittest.TestCase):
                 self.assertEqual(payload["fix_type"], "NO_FIX")
 
                 driver.publish_rtk_fix({
+                    "simTimeNanos": 8_409_193_650_000_001,
                     "rtkFix": {
                         "valid": True,
                         "fix_type": "RTK_FIXED",
@@ -2783,6 +2894,10 @@ class MinecraftModClientTest(unittest.TestCase):
                 })
                 self.assertEqual(len(status_msgs), 2)
                 self.assertEqual(len(fix_msgs), 1)
+                self.assertEqual(
+                    (fix_msgs[0].header.stamp.sec, fix_msgs[0].header.stamp.nanosec),
+                    (8_409_193, 650_000_001),
+                )
                 self.assertAlmostEqual(fix_msgs[0].pose.pose.position.x, 80.5)
                 self.assertAlmostEqual(fix_msgs[0].pose.pose.position.y, -22.25)
                 self.assertAlmostEqual(fix_msgs[0].pose.covariance[0], 0.0025)

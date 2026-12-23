@@ -49,8 +49,9 @@ This package exposes a real Forge 1.20.4 client through existing contracts.
     adjustment, change one axis at a time and inspect a new snapshot.
   - Must not be called directly while a navigation goal reports `navigating`;
     refine the navigation goal and wait until navigation is terminal.
-- `robonix/primitive/camera/driver`
-  - Waits for the Forge client Mod to join a world before becoming ready.
+- `robonix/lifecycle/driver`
+  - Shared runtime lifecycle Driver (selected implicitly); waits for the Forge
+    client Mod to join a world before becoming ready.
 - `robonix/primitive/chassis/odom`
   - Publishes player pose with a configurable nominal eye height and derived
     planar velocity in a ROS ENU odometry frame. One block is one metre.
@@ -58,12 +59,14 @@ This package exposes a real Forge 1.20.4 client through existing contracts.
     `minecraft_odom → minecraft_view_base` (using the configured frame names),
     enabling generic mapping and Nav2 providers without a Minecraft-specific
     transform adapter.
-  - While the chassis lifecycle is active, a bounded `/cmd_vel` bridge accepts
-    planar ROS Twist commands from generic Navigation. It executes only short
-    latest-command chunks and explicitly stops when commands become stale,
-    during deactivation, or during shutdown.
   - Shares the aggregate `minecraft_mod` provider and Forge client connection
     with the camera, lidar, perception, and Minecraft action capabilities.
+- `robonix/primitive/chassis/twist_in`
+  - ROS 2 `geometry_msgs/msg/Twist` input (`cmd_vel_topic`, default `/cmd_vel`,
+    QoS `reliable`) for `client_gateway` teleoperation and generic Navigation.
+  - While the chassis lifecycle is active, executes short latest-command chunks
+    and explicitly stops on zero velocity, command timeout, deactivation, or
+    shutdown.
   - In `use_sim_time` mode, the provider publishes Minecraft `gameTime` on
     `/clock`, stamps all streams with the capture tick, and publishes an exact
     scoring-only pose on `/minecraft/ground_truth/pose`.

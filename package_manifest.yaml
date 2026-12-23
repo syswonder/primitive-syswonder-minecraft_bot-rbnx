@@ -27,18 +27,6 @@ capabilities:
     transport: ros2
   - name: robonix/primitive/lidar/lidar
     transport: ros2
-  - name: robonix/primitive/lidar/lidar_rings
-    transport: ros2
-  - name: robonix/primitive/lidar/lidar_low
-    transport: ros2
-  - name: robonix/primitive/lidar/lidar_high
-    transport: ros2
-  - name: robonix/primitive/gnss/rtk_fix
-    transport: ros2
-    path: capabilities/gnss/rtk_fix.v1.toml
-  - name: robonix/primitive/gnss/rtk_status
-    transport: ros2
-    path: capabilities/gnss/rtk_status.v1.toml
   - name: robonix/primitive/clock/get_status
     transport: grpc
   - name: robonix/primitive/clock/watch_status
@@ -46,6 +34,8 @@ capabilities:
   - name: robonix/primitive/chassis/move
     transport: [grpc, mcp]
   - name: robonix/primitive/chassis/odom
+    transport: ros2
+  - name: robonix/primitive/chassis/twist_in
     transport: ros2
   - name: robonix/primitive/perception/objects
     transport: ros2

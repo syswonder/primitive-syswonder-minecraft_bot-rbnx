@@ -27,7 +27,10 @@ from minecraft_mod_driver.clock_emulation import ClockEmulator, ClockSample
 import chassis_mcp  # noqa: E402
 import minecraft_mcp  # noqa: E402
 import chassis_pb2  # noqa: E402
-import clock_pb2  # noqa: E402
+try:
+    import clock_msgs_pb2 as clock_pb2  # noqa: E402
+except ModuleNotFoundError:
+    import clock_pb2  # noqa: E402
 import std_msgs_pb2  # noqa: E402
 
 import builtin_interfaces_mcp  # noqa: E402
@@ -977,7 +980,11 @@ def publish_odom(observation: dict[str, Any], timestamp: float | None = None) ->
     previous_odom_sample = (now, x, y, yaw)
 
     message = Odometry()
-    message.header.stamp.sec, message.header.stamp.nanosec = split_timestamp(now)
+    if use_sim_time and "simTimeNanos" in observation:
+        stamp = split_timestamp_ns(observation["simTimeNanos"])
+    else:
+        stamp = split_timestamp(now)
+    message.header.stamp.sec, message.header.stamp.nanosec = stamp
     message.header.frame_id = odom_frame_id
     message.child_frame_id = base_frame_id
     message.pose.pose.position.x = x
@@ -1800,8 +1807,11 @@ def publish_rtk_fix(result: dict[str, Any]) -> None:
         return
     from geometry_msgs.msg import PoseWithCovarianceStamped  # type: ignore
 
-    ts = float(fix.get("timestamp", 0.0)) if use_sim_time else time.time()
-    sec, nanosec = split_timestamp(ts)
+    if use_sim_time and "simTimeNanos" in result:
+        sec, nanosec = split_timestamp_ns(result["simTimeNanos"])
+    else:
+        ts = float(fix.get("timestamp", 0.0)) if use_sim_time else time.time()
+        sec, nanosec = split_timestamp(ts)
     msg = PoseWithCovarianceStamped()
     msg.header.stamp.sec = sec
     msg.header.stamp.nanosec = nanosec
@@ -3541,6 +3551,11 @@ def initialize_chassis(config: dict[str, Any]):
                 cmd_vel_topic,
                 receive_cmd_vel,
                 10,
+            )
+            minecraft_chassis.declare_ros2_topic(
+                "robonix/primitive/chassis/twist_in",
+                cmd_vel_topic,
+                qos="reliable",
             )
         if odom_transform_broadcaster is None:
             from tf2_ros import TransformBroadcaster  # type: ignore

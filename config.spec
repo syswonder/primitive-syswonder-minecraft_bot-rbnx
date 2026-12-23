@@ -81,8 +81,9 @@ config:
   lidar_high_topic: /minecraft/lidar/scan_high
 
   # string, fully-qualified ROS topic, default: /cmd_vel.
-  # Generic Navigation's guarded Twist output. The bridge is active only while
-  # the chassis lifecycle is ACTIVE.
+  # Declared as robonix/primitive/chassis/twist_in (ROS 2 geometry_msgs/msg/Twist,
+  # QoS reliable) for client_gateway teleop and Nav2. The bridge is active only
+  # while the chassis lifecycle is ACTIVE.
   cmd_vel_topic: /cmd_vel
 
   # float, seconds, default: 0.25; must be within [0.05, 1].
