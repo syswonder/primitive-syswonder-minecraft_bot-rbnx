@@ -1,0 +1,6 @@
+{
+  "itemGroup.robonix_minecraft.robonix": "Robonix",
+  "block.robonix_minecraft.elevator_controller": "Robonix Elevator Controller",
+  "block.robonix_minecraft.redstone_io": "Robonix Redstone I/O",
+  "block.robonix_minecraft.elevator_station": "Robonix Reusable Elevator Station"
+}

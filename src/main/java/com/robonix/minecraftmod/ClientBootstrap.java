@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 package com.robonix.minecraftmod;
 
+import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
 import net.minecraftforge.common.MinecraftForge;
 
 /** Keeps client-only classes out of dedicated-server class loading. */
@@ -25,6 +26,11 @@ public final class ClientBootstrap {
         MinecraftForge.EVENT_BUS.addListener(control::onMovementInput);
         MinecraftForge.EVENT_BUS.addListener(actions::onClientTick);
         MinecraftForge.EVENT_BUS.addListener(chatBridge::onPlayerChat);
+        MinecraftForge.EVENT_BUS.addListener(
+                (ClientPlayerNetworkEvent.LoggingOut event) -> {
+                    ControllerClient.clear();
+                    RedstoneIoClient.clear();
+                });
         server.start();
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {

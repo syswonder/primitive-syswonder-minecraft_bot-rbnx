@@ -47,6 +47,17 @@ Set `RBNX_MINECRAFT_USE_NVIDIA=1` (and optionally `MC_NVIDIA_DISPLAY=:48`) to ru
 
 The server-chat bridge is disabled by default (`RBNX_MINECRAFT_CHAT_ENABLED=0`). Set `RBNX_MINECRAFT_CHAT_ENABLED=1` to run it as a non-fatal companion process that forwards addressed player chat (default prefix `@bot`, configurable via `RBNX_MINECRAFT_CHAT_PREFIX`) to `ROBONIX_LIAISON_ENDPOINT` (default `127.0.0.1:50081`) and relays progress back to server chat. Restrict access with `RBNX_MINECRAFT_CHAT_ALLOWED_PLAYERS` (comma-separated UUIDs or player names); exiting the bridge does not stop the driver, viewer, or Minecraft client.
 
+### Elevator systems
+
+The Mod ships both elevator architectures on the dedicated-server loopback interface (`RBNX_MINECRAFT_ELEVATOR_PORT=25577`; set `0` to disable):
+
+- **Redstone controller** (`robonix_minecraft:elevator_controller`): outputs 0/15 redstone signals to command blocks with real block `door_region` observation (`scripts/elevator_controller.py`). See [`docs/elevator-controller.md`](docs/elevator-controller.md).
+- **Native moving cabin** (`robonix_minecraft:elevator_station`): vertical station columns tick a smooth moving cabin with doorway obstacle checks and `/robonix_elevator` management commands (`build`, `rename_floor`, and `resize` require OP level 2; Shift+right-click shaft generation also allows creative mode). See [`docs/elevator-multiplayer.md`](docs/elevator-multiplayer.md).
+
+### Generic redstone I/O
+
+The Mod also provides a standalone `robonix_minecraft:redstone_io` block (`0..15` analog or boolean output on `facing`, `0..15` input sensing on the other five faces) plus arbitrary loaded-block signal reading (`redstone_read`) on the loopback TCP interfaces (`25577` server / `25576` client with OP 2). See [`docs/redstone-io.md`](docs/redstone-io.md) and [`scripts/redstone_io.py`](scripts/redstone_io.py).
+
 ## Configuration Highlights
 
 See [`config.spec`](config.spec) and [`.env.example`](.env.example) for the complete reference:
