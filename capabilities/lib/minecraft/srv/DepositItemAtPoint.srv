@@ -1,6 +1,6 @@
-int32 x
-int32 y
-int32 z
+float64 odom_x
+float64 odom_y
+float64 odom_z
 string item
 uint32 count
 ---

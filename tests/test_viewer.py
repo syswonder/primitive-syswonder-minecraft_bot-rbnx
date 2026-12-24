@@ -168,6 +168,7 @@ class ViewerTests(unittest.TestCase):
                 urllib.request.urlopen(url)
             self.assertEqual(raised.exception.code, 503)
             self.assertIn("connection lost", raised.exception.read().decode())
+            raised.exception.close()
         finally:
             server.shutdown()
             server.server_close()
@@ -205,7 +206,9 @@ class ViewerTests(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as raised:
                 urllib.request.urlopen(base + "/depth.png")
             self.assertEqual(raised.exception.code, 503)
-            health = json.load(urllib.request.urlopen(base + "/health"))
+            raised.exception.close()
+            with urllib.request.urlopen(base + "/health") as health_response:
+                health = json.load(health_response)
             self.assertTrue(health["ready"])
             self.assertFalse(health["depthReady"])
             self.assertEqual(health["depthError"], "depth unavailable")

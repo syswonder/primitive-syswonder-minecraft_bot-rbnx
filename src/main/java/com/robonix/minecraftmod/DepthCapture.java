@@ -5,6 +5,8 @@ import com.mojang.blaze3d.pipeline.RenderTarget;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
+import java.util.ArrayDeque;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -18,9 +20,12 @@ import org.lwjgl.system.MemoryUtil;
 
 /** Captures and linearizes the rendered world depth buffer. */
 public final class DepthCapture implements AutoCloseable {
+    private static final int HISTORY_SIZE = 8;
     private static final float NEAR_PLANE = 0.05F;
     private static final int MAX_CAPTURE_PIXELS = 3840 * 2160;
+    private final RgbdFrameCoordinator rgbdCoordinator;
     private final AtomicReference<Frame> latest = new AtomicReference<>();
+    private final ArrayDeque<Frame> history = new ArrayDeque<>(HISTORY_SIZE);
     private final AtomicBoolean processing = new AtomicBoolean(false);
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final ExecutorService converter = Executors.newSingleThreadExecutor(runnable -> {
@@ -34,32 +39,55 @@ public final class DepthCapture implements AutoCloseable {
     private final int outputHeight = Math.min(envInt("RBNX_MINECRAFT_CAPTURE_HEIGHT", 540), 2160);
     private long lastCaptureNanos;
 
+    public DepthCapture(RgbdFrameCoordinator rgbdCoordinator) {
+        this.rgbdCoordinator = rgbdCoordinator;
+    }
+
     /** Reads world depth after level rendering and before GUI overlays. */
     public void onRenderLevel(RenderLevelStageEvent event) {
         if (closed.get() || event.getStage() != RenderLevelStageEvent.Stage.AFTER_LEVEL) {
             return;
         }
+        rgbdCoordinator.beginRenderFrame();
         long now = System.nanoTime();
         if (now - lastCaptureNanos < intervalNanos || !processing.compareAndSet(false, true)) {
             return;
         }
         lastCaptureNanos = now;
-        readDepthBuffer();
+        try {
+            RgbdFrameCoordinator.FrameToken token = rgbdCoordinator.startCapture(
+                    Minecraft.getInstance(), event.getPartialTick());
+            readDepthBuffer(token);
+        } catch (RuntimeException | OutOfMemoryError exception) {
+            processing.set(false);
+            RobonixMinecraftMod.LOGGER.error("Failed to capture Minecraft depth frame", exception);
+        }
     }
 
     /** Returns a recent depth frame or null when capture is unavailable or stale. */
     public Frame latest() {
         Frame frame = latest.get();
         long maxAgeMillis = Math.max(5000L, TimeUnit.NANOSECONDS.toMillis(intervalNanos) * 3L);
-        if (frame == null || System.currentTimeMillis() - frame.timestampMs() > maxAgeMillis) {
+        if (frame == null || System.nanoTime() - frame.capturedWallNanos()
+                > TimeUnit.MILLISECONDS.toNanos(maxAgeMillis)) {
             return null;
         }
         return frame;
     }
 
+    /** Returns recent fresh frames so RGB-D can select a common simulation tick. */
+    public synchronized List<Frame> recent() {
+        long oldest = System.nanoTime() - TimeUnit.MILLISECONDS.toNanos(
+                Math.max(5000L, TimeUnit.NANOSECONDS.toMillis(intervalNanos) * 3L));
+        return history.stream().filter(frame -> frame.capturedWallNanos() >= oldest).toList();
+    }
+
     /** Copies GPU depth on the render thread and schedules CPU linearization. */
-    private void readDepthBuffer() {
+    private void readDepthBuffer(RgbdFrameCoordinator.FrameToken token) {
         Minecraft minecraft = Minecraft.getInstance();
+        SimulationClock.SampleContext sample = token.sample();
+        long capturedWallMillis = System.currentTimeMillis();
+        long capturedWallNanos = System.nanoTime();
         RenderTarget target = minecraft.getMainRenderTarget();
         int width = target.viewWidth;
         int height = target.viewHeight;
@@ -86,8 +114,10 @@ public final class DepthCapture implements AutoCloseable {
             float[] depth = new float[pixelCount];
             buffer.get(depth);
             float farPlane = minecraft.gameRenderer.getDepthFar();
-            long timestampMs = System.currentTimeMillis();
-            converter.execute(() -> convert(depth, width, height, farPlane, timestampMs));
+            int verticalFovDeg = minecraft.options.fov().get();
+            converter.execute(() -> convert(
+                    depth, width, height, farPlane, verticalFovDeg, token.renderFrameId(), sample,
+                    token.hostClock(), capturedWallMillis, capturedWallNanos));
         } catch (RuntimeException | OutOfMemoryError exception) {
             processing.set(false);
             RobonixMinecraftMod.LOGGER.error("Failed to read Minecraft depth buffer", exception);
@@ -122,7 +152,12 @@ public final class DepthCapture implements AutoCloseable {
             int sourceWidth,
             int sourceHeight,
             float farPlane,
-            long timestampMs
+            int verticalFovDeg,
+            long renderFrameId,
+            SimulationClock.SampleContext sample,
+            CaptureClock.Sample hostClock,
+            long capturedWallMillis,
+            long capturedWallNanos
     ) {
         try {
             double scale = Math.min(1.0, Math.min(
@@ -142,7 +177,18 @@ public final class DepthCapture implements AutoCloseable {
                 }
             }
             if (!closed.get() && !Thread.currentThread().isInterrupted()) {
-                latest.set(new Frame(output.array(), width, height, timestampMs));
+                Frame frame = new Frame(output.array(), width, height,
+                        renderFrameId,
+                        sample.tickId(), sample.partialTick(), sample.simTimeNanos(),
+                        sample.captureSequence(),
+                        capturedWallMillis, capturedWallNanos, verticalFovDeg, hostClock);
+                latest.set(frame);
+                synchronized (this) {
+                    history.addLast(frame);
+                    while (history.size() > HISTORY_SIZE) {
+                        history.removeFirst();
+                    }
+                }
             }
         } catch (RuntimeException | OutOfMemoryError exception) {
             RobonixMinecraftMod.LOGGER.error("Failed to convert Minecraft depth buffer", exception);
@@ -188,5 +234,18 @@ public final class DepthCapture implements AutoCloseable {
     }
 
     /** Immutable raw depth image shared with command connections. */
-    public record Frame(byte[] data, int width, int height, long timestampMs) {}
+    public record Frame(
+            byte[] data,
+            int width,
+            int height,
+            long renderFrameId,
+            long tickId,
+            float partialTick,
+            long simTimeNanos,
+            long captureSequence,
+            long timestampMs,
+            long capturedWallNanos,
+            int verticalFovDeg,
+            CaptureClock.Sample hostClock
+    ) {}
 }

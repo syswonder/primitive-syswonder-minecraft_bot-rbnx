@@ -14,6 +14,9 @@ import net.minecraft.client.multiplayer.PlayerInfo;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.state.BlockState;
@@ -24,17 +27,24 @@ import net.minecraft.world.phys.Vec3;
 /** Builds the structured observation consumed by the existing map service. */
 public final class ObservationFactory {
     private static final Set<String> SEMANTIC_BLOCK_WHITELIST = Set.of(
+            "minecraft:iron_door",
             "minecraft:chest",
             "minecraft:trapped_chest",
             "minecraft:crafting_table",
-            "minecraft:furnace");
+            "minecraft:furnace",
+            "minecraft:cauldron",
+            "minecraft:water_cauldron");
+    private static final Set<String> SEMANTIC_ENTITY_WHITELIST = Set.of(
+            "minecraft:zombie",
+            "minecraft:player");
     private static final Map<String, DiscoveredBlock> DISCOVERED_BLOCKS = new LinkedHashMap<>();
+    private static final int MAX_DISCOVERED_BLOCKS = 512;
     private static ClientLevel discoveredLevel;
 
     private ObservationFactory() {}
 
     /** Captures player state and a bounded surface-block scan on the client thread. */
-    public static JsonObject create(Minecraft minecraft) {
+    public static JsonObject create(Minecraft minecraft, SimulationClock simulationClock) {
         LocalPlayer player = minecraft.player;
         ClientLevel level = minecraft.level;
         if (player == null || level == null) {
@@ -42,9 +52,12 @@ public final class ObservationFactory {
         }
 
         Instant capturedAt = Instant.now();
+        SimulationClock.SampleContext sample = simulationClock.capture(minecraft);
         JsonObject observation = new JsonObject();
         observation.addProperty("schemaVersion", 1);
         observation.addProperty("timestamp", capturedAt.toString());
+        observation.addProperty("tickId", sample.tickId());
+        observation.addProperty("simTimeNanos", sample.simTimeNanos());
         observation.addProperty("coordinateFrame", "minecraft_world");
         observation.add("units", units());
         observation.addProperty("username", player.getGameProfile().getName());
@@ -57,7 +70,7 @@ public final class ObservationFactory {
         observation.addProperty("pitch", round(Math.toRadians(player.getXRot())));
         observation.addProperty("onGround", player.onGround());
         observation.add("held", held(level, player.getMainHandItem()));
-        observation.add("nearbyEntities", new JsonArray());
+        observation.add("nearbyEntities", nearbyEntities(level, player, capturedAt));
         observation.add("nearbyBlocks", nearbyBlocks(level, player.blockPosition()));
         observation.add("semanticBlocks", semanticBlocks(level, player, capturedAt));
         return observation;
@@ -104,15 +117,87 @@ public final class ObservationFactory {
     }
 
     /** Returns true when the first collidable block on the eye ray is the candidate. */
-    private static boolean isVisible(ClientLevel level, LocalPlayer player, BlockPos position) {
+    static boolean isVisible(ClientLevel level, LocalPlayer player, BlockPos position) {
         Vec3 target = Vec3.atCenterOf(position);
         BlockHitResult hit = level.clip(new ClipContext(
                 player.getEyePosition(), target, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player));
         return hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(position);
     }
 
+    /**
+     * Registers one line-of-sight visible whitelisted block in the persistent
+     * discovery snapshot consumed by the normal observation publisher.
+     */
+    static boolean rememberVisibleBlock(
+            ClientLevel level,
+            LocalPlayer player,
+            String dimension,
+            BlockPos position,
+            String label
+    ) {
+        if (!SEMANTIC_BLOCK_WHITELIST.contains(label)
+                || !isVisible(level, player, position)) {
+            return false;
+        }
+        if (discoveredLevel != level) {
+            DISCOVERED_BLOCKS.clear();
+            discoveredLevel = level;
+        }
+        String id = blockId(dimension, position);
+        DISCOVERED_BLOCKS.put(id, new DiscoveredBlock(
+                id, label, position.immutable(), Instant.now().toString()));
+        while (DISCOVERED_BLOCKS.size() > MAX_DISCOVERED_BLOCKS) {
+            var iterator = DISCOVERED_BLOCKS.values().iterator();
+            iterator.next();
+            iterator.remove();
+        }
+        return true;
+    }
+
+    /** Returns visible live semantic entities with stable UUID identity and geometry. */
+    private static JsonArray nearbyEntities(
+            ClientLevel level,
+            LocalPlayer player,
+            Instant capturedAt
+    ) {
+        double radius = envInt("RBNX_MINECRAFT_ENTITY_RADIUS", 16);
+        double radiusSquared = radius * radius;
+        String dimension = level.dimension().location().toString();
+        JsonArray entities = new JsonArray();
+        for (Entity entity : level.entitiesForRendering()) {
+            if (!(entity instanceof LivingEntity living)
+                    || entity == player
+                    || !living.isAlive()
+                    || player.distanceToSqr(entity) > radiusSquared) {
+                continue;
+            }
+            String name = level.registryAccess().registryOrThrow(Registries.ENTITY_TYPE)
+                    .getKey(entity.getType()).toString();
+            if (!SEMANTIC_ENTITY_WHITELIST.contains(name) || !player.hasLineOfSight(entity)) {
+                continue;
+            }
+            if (entity instanceof Player targetPlayer && !PlayerCombatPolicy.permits(targetPlayer)) {
+                continue;
+            }
+            Vec3 center = entity.getBoundingBox().getCenter();
+            JsonObject entry = new JsonObject();
+            entry.addProperty("id", "entity:" + dimension + "@" + entity.getUUID());
+            entry.addProperty("uuid", entity.getUUID().toString());
+            entry.addProperty("name", name);
+            entry.add("position", position(center.x, center.y, center.z));
+            entry.addProperty("yaw", round(observationYaw(entity.getYRot())));
+            entry.addProperty("width", round(entity.getBoundingBox().getXsize()));
+            entry.addProperty("height", round(entity.getBoundingBox().getYsize()));
+            entry.addProperty("depth", round(entity.getBoundingBox().getZsize()));
+            entry.addProperty("health", round(living.getHealth()));
+            entry.addProperty("lastSeen", capturedAt.toString());
+            entities.add(entry);
+        }
+        return entities;
+    }
+
     /** Builds a stable identifier from the dimension and integer block coordinates. */
-    private static String blockId(String dimension, BlockPos position) {
+    static String blockId(String dimension, BlockPos position) {
         return dimension + "@" + position.getX() + "," + position.getY() + "," + position.getZ();
     }
 

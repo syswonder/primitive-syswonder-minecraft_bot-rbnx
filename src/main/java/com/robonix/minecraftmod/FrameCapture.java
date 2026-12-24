@@ -5,7 +5,9 @@ import com.mojang.blaze3d.platform.NativeImage;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.Iterator;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -23,7 +25,11 @@ import net.minecraftforge.client.event.ScreenEvent;
 
 /** Captures the final client framebuffer and retains the latest JPEG frame. */
 public final class FrameCapture implements AutoCloseable {
+    private static final int HISTORY_SIZE = 8;
+    private final SimulationClock simulationClock;
+    private final RgbdFrameCoordinator rgbdCoordinator;
     private final AtomicReference<Frame> latest = new AtomicReference<>();
+    private final ArrayDeque<Frame> history = new ArrayDeque<>(HISTORY_SIZE);
     private final AtomicBoolean encoding = new AtomicBoolean(false);
     private final ExecutorService encoder = Executors.newSingleThreadExecutor(runnable -> {
         Thread thread = new Thread(runnable, "robonix-frame-encoder");
@@ -37,30 +43,48 @@ public final class FrameCapture implements AutoCloseable {
     private final float jpegQuality = envFloat("RBNX_MINECRAFT_JPEG_QUALITY", 0.8F);
     private long lastCaptureNanos;
 
+    public FrameCapture(
+            SimulationClock simulationClock,
+            RgbdFrameCoordinator rgbdCoordinator
+    ) {
+        this.simulationClock = simulationClock;
+        this.rgbdCoordinator = rgbdCoordinator;
+    }
+
     /** Reads a frame on the render thread at a bounded rate and encodes it asynchronously. */
     public void onRenderGui(RenderGuiEvent.Post event) {
         if (Minecraft.getInstance().screen == null) {
-            capture();
+            capture(rgbdCoordinator.claimForRgb());
         }
     }
 
     /** Captures after an open inventory, menu, or other screen has rendered. */
     public void onRenderScreen(ScreenEvent.Render.Post event) {
-        capture();
+        capture(rgbdCoordinator.claimForRgb());
     }
 
     /** Takes one owned native image when rate and encoder capacity permit. */
-    private void capture() {
+    private void capture(RgbdFrameCoordinator.FrameToken token) {
         long now = System.nanoTime();
-        if (now - lastCaptureNanos < intervalNanos || !encoding.compareAndSet(false, true)) {
+        if ((token == null && now - lastCaptureNanos < intervalNanos)
+                || !encoding.compareAndSet(false, true)) {
             return;
         }
         lastCaptureNanos = now;
         NativeImage image = null;
         try {
-            image = Screenshot.takeScreenshot(Minecraft.getInstance().getMainRenderTarget());
+            Minecraft minecraft = Minecraft.getInstance();
+            SimulationClock.SampleContext sample = token == null
+                    ? simulationClock.capture(minecraft, minecraft.getPartialTick())
+                    : token.sample();
+            long renderFrameId = token == null ? 0L : token.renderFrameId();
+            CaptureClock.Sample hostClock = token == null
+                    ? rgbdCoordinator.captureHostClock() : token.hostClock();
+            long capturedWallMillis = System.currentTimeMillis();
+            image = Screenshot.takeScreenshot(minecraft.getMainRenderTarget());
             NativeImage ownedImage = image;
-            encoder.execute(() -> encode(ownedImage));
+            encoder.execute(() -> encode(
+                    ownedImage, renderFrameId, sample, hostClock, capturedWallMillis, now));
         } catch (RuntimeException exception) {
             if (image != null) {
                 image.close();
@@ -74,18 +98,43 @@ public final class FrameCapture implements AutoCloseable {
     public Frame latest() {
         Frame frame = latest.get();
         long maxAgeMillis = Math.max(5000L, TimeUnit.NANOSECONDS.toMillis(intervalNanos) * 3L);
-        if (frame == null || System.currentTimeMillis() - frame.timestampMs() > maxAgeMillis) {
+        if (frame == null || System.nanoTime() - frame.capturedWallNanos()
+                > TimeUnit.MILLISECONDS.toNanos(maxAgeMillis)) {
             return null;
         }
         return frame;
     }
 
+    /** Returns recent fresh frames so RGB-D can select a common simulation tick. */
+    public synchronized List<Frame> recent() {
+        long oldest = System.nanoTime() - TimeUnit.MILLISECONDS.toNanos(
+                Math.max(5000L, TimeUnit.NANOSECONDS.toMillis(intervalNanos) * 3L));
+        return history.stream().filter(frame -> frame.capturedWallNanos() >= oldest).toList();
+    }
+
     /** Converts one owned native image to a scaled JPEG and releases native memory. */
-    private void encode(NativeImage image) {
+    private void encode(
+            NativeImage image,
+            long renderFrameId,
+            SimulationClock.SampleContext sample,
+            CaptureClock.Sample hostClock,
+            long capturedWallMillis,
+            long capturedWallNanos
+    ) {
         try (image) {
             BufferedImage buffered = scale(image, outputWidth, outputHeight);
             byte[] data = writeJpeg(buffered, jpegQuality);
-            latest.set(new Frame(data, buffered.getWidth(), buffered.getHeight(), System.currentTimeMillis()));
+            Frame frame = new Frame(data, buffered.getWidth(), buffered.getHeight(),
+                    renderFrameId,
+                    sample.tickId(), sample.partialTick(), sample.simTimeNanos(),
+                    sample.captureSequence(), capturedWallMillis, capturedWallNanos, hostClock);
+            latest.set(frame);
+            synchronized (this) {
+                history.addLast(frame);
+                while (history.size() > HISTORY_SIZE) {
+                    history.removeFirst();
+                }
+            }
         } catch (Exception exception) {
             RobonixMinecraftMod.LOGGER.error("Failed to encode Minecraft frame", exception);
         } finally {
@@ -168,5 +217,17 @@ public final class FrameCapture implements AutoCloseable {
     }
 
     /** Immutable encoded camera frame shared with command connections. */
-    public record Frame(byte[] data, int width, int height, long timestampMs) {}
+    public record Frame(
+            byte[] data,
+            int width,
+            int height,
+            long renderFrameId,
+            long tickId,
+            float partialTick,
+            long simTimeNanos,
+            long captureSequence,
+            long timestampMs,
+            long capturedWallNanos,
+            CaptureClock.Sample hostClock
+    ) {}
 }
