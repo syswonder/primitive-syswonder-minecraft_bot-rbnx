@@ -14,8 +14,9 @@ public final class ClientBootstrap {
         DepthCapture depthCapture = new DepthCapture(rgbdCoordinator);
         MinecraftControl control = new MinecraftControl(simulationClock);
         MinecraftActions actions = new MinecraftActions(control);
+        MinecraftChatBridge chatBridge = new MinecraftChatBridge();
         LocalCommandServer server = new LocalCommandServer(
-                simulationClock, frameCapture, depthCapture, control, actions);
+                simulationClock, frameCapture, depthCapture, control, actions, chatBridge);
 
         MinecraftForge.EVENT_BUS.addListener(frameCapture::onRenderGui);
         MinecraftForge.EVENT_BUS.addListener(frameCapture::onRenderScreen);
@@ -23,6 +24,7 @@ public final class ClientBootstrap {
         MinecraftForge.EVENT_BUS.addListener(control::onClientTick);
         MinecraftForge.EVENT_BUS.addListener(control::onMovementInput);
         MinecraftForge.EVENT_BUS.addListener(actions::onClientTick);
+        MinecraftForge.EVENT_BUS.addListener(chatBridge::onPlayerChat);
         server.start();
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {

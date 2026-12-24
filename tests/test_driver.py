@@ -3134,10 +3134,20 @@ class MinecraftModClientTest(unittest.TestCase):
             configured_lidar_ray_count({"lidar_ray_count": 8})
         with self.assertRaisesRegex(ValueError, "16 through 1440"):
             configured_lidar_ray_count({"lidar_ray_count": True})
+        with self.assertRaisesRegex(ValueError, "integer from 16 through 1440"):
+            configured_lidar_ray_count({"lidar_ray_count": 16.9})
+        with self.assertRaisesRegex(ValueError, "integer from 16 through 1440"):
+            configured_lidar_ray_count({"lidar_ray_count": "16.9"})
+        with self.assertRaisesRegex(ValueError, "integer from 16 through 1440"):
+            configured_lidar_ray_count({"lidar_ray_count": None})
         with self.assertRaisesRegex(ValueError, "1 through 64"):
             configured_lidar_range({"lidar_range_max": float("inf")})
         with self.assertRaisesRegex(ValueError, "1 through 64"):
             configured_lidar_range({"lidar_range_max": True})
+        with self.assertRaisesRegex(ValueError, "1 through 64"):
+            configured_lidar_range({"lidar_range_max": None})
+        with self.assertRaisesRegex(ValueError, "1 through 64"):
+            configured_lidar_range({"lidar_range_max": "abc"})
 
     def test_lidar_rings_configuration_is_bounded(self) -> None:
         """Validate named ring heights without changing the single-scan path."""
@@ -3161,8 +3171,12 @@ class MinecraftModClientTest(unittest.TestCase):
             configured_lidar_rings({"lidar_rings": [{"name": " ", "height_m": 0.6}]})
         with self.assertRaisesRegex(ValueError, r"within \[0, 3\]"):
             configured_lidar_rings({"lidar_rings": [{"name": "low", "height_m": 3.5}]})
-        with self.assertRaisesRegex(ValueError, "must be a number"):
+        with self.assertRaisesRegex(ValueError, "must be a finite number"):
             configured_lidar_rings({"lidar_rings": [{"name": "low", "height_m": True}]})
+        with self.assertRaisesRegex(ValueError, "must be a non-empty string"):
+            configured_lidar_rings({"lidar_rings": [{"name": 123, "height_m": 0.6}]})
+        with self.assertRaisesRegex(ValueError, "must be a finite number"):
+            configured_lidar_rings({"lidar_rings": [{"name": "low", "height_m": None}]})
 
     def test_lidar_ring_entries_require_body_height(self) -> None:
         """Reject ring responses without a finite body-relative z."""
@@ -3189,6 +3203,29 @@ class MinecraftModClientTest(unittest.TestCase):
             lidar_ring_entries({"lidarRings": [without_z]})
         with self.assertRaisesRegex(ValueError, "z must be finite"):
             lidar_ring_entries({"lidarRings": [{**ring, "z": float("nan")}]})
+        with self.assertRaisesRegex(ValueError, "timestamps do not match"):
+            lidar_ring_entries({"lidarRings": [
+                ring,
+                {**ring, "name": "high", "timestampMs": 1_750_000_000_251},
+            ]})
+        sim_ring = {
+            key: value for key, value in ring.items() if key != "timestampMs"
+        }
+        saved_sim = driver.use_sim_time
+        try:
+            driver.use_sim_time = True
+            with self.assertRaisesRegex(ValueError, "timestamps do not match"):
+                lidar_ring_entries({"lidarRings": [
+                    {**sim_ring, "simTimeNanos": 10_000_000_000_000_001},
+                    {**sim_ring, "name": "high", "simTimeNanos": 10_000_000_000_000_002},
+                ]})
+            with self.assertRaisesRegex(ValueError, "simTimeNanos"):
+                lidar_ring_entries({"lidarRings": [
+                    {**sim_ring, "simTimeNanos": 10_000_000_000_000_001},
+                    {**ring, "name": "high"},
+                ]})
+        finally:
+            driver.use_sim_time = saved_sim
 
     def test_publish_lidar_rings_scans_and_exact_sim_time_nanos(self) -> None:
         """Pack PointCloud2, publish low/high LaserScans, and preserve 10**16+1 ns stamps."""

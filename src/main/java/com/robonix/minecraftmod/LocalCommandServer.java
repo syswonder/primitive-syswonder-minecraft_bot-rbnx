@@ -30,12 +30,14 @@ import net.minecraft.client.Minecraft;
 /** Serves the confirmed loopback JSON-lines command interface. */
 public final class LocalCommandServer implements AutoCloseable {
     static final int DEFAULT_PORT = 25576;
+    private static final double DEFAULT_LIDAR_RANGE_MAX = 16.0;
     private static final Gson GSON = new Gson();
     private final SimulationClock simulationClock;
     private final FrameCapture frameCapture;
     private final DepthCapture depthCapture;
     private final MinecraftControl control;
     private final MinecraftActions actions;
+    private final MinecraftChatBridge chatBridge;
     private final int port = envPort();
     private final ExecutorService connections = Executors.newFixedThreadPool(4, runnable -> {
         Thread thread = new Thread(runnable, "robonix-command-connection");
@@ -49,13 +51,15 @@ public final class LocalCommandServer implements AutoCloseable {
             FrameCapture frameCapture,
             DepthCapture depthCapture,
             MinecraftControl control,
-            MinecraftActions actions
+            MinecraftActions actions,
+            MinecraftChatBridge chatBridge
     ) {
         this.simulationClock = simulationClock;
         this.frameCapture = frameCapture;
         this.depthCapture = depthCapture;
         this.control = control;
         this.actions = actions;
+        this.chatBridge = chatBridge;
     }
 
     /** Binds the loopback listener in a daemon thread without delaying client startup. */
@@ -199,10 +203,10 @@ public final class LocalCommandServer implements AutoCloseable {
             case "rgbd_snapshot" -> CompletableFuture.completedFuture(rgbdSnapshot());
             case "lidar_scan" -> lidarScan(
                     request.has("ray_count") ? requiredInt(request, "ray_count") : 180,
-                    request.has("range_max") ? request.get("range_max").getAsDouble() : 16.0);
+                    request.has("range_max") ? request.get("range_max").getAsDouble() : DEFAULT_LIDAR_RANGE_MAX);
             case "lidar_scan_rings" -> lidarScanRings(
                     request.has("ray_count") ? requiredInt(request, "ray_count") : 180,
-                    request.has("range_max") ? request.get("range_max").getAsDouble() : 32.0,
+                    request.has("range_max") ? request.get("range_max").getAsDouble() : DEFAULT_LIDAR_RANGE_MAX,
                     request.has("rings") && request.get("rings").isJsonArray()
                             ? request.getAsJsonArray("rings") : new JsonArray());
             case "move" -> request.has("distance")
@@ -287,6 +291,9 @@ public final class LocalCommandServer implements AutoCloseable {
                     requiredInt(request, "y"),
                     requiredInt(request, "z"),
                     requiredLong(request, "count"));
+            case "poll_chat" -> chatBridge.poll(
+                    request.has("limit") ? requiredInt(request, "limit") : 16);
+            case "send_chat" -> chatBridge.send(requiredString(request, "message"));
             default -> CompletableFuture.failedFuture(
                     new IllegalArgumentException("unsupported command: " + command));
         };
