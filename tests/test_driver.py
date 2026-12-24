@@ -125,6 +125,15 @@ class MinecraftModClientTest(unittest.TestCase):
             driver.lidar_range_max,
             driver.lidar_frame_id,
             driver.lidar_stream_hz,
+            driver.rtk_fix_publisher,
+            driver.rtk_status_publisher,
+            driver.rtk_enabled,
+            driver.rtk_topic,
+            driver.rtk_status_topic,
+            driver.rtk_frame_id,
+            driver.rtk_stream_hz,
+            driver.rtk_max_range_m,
+            driver.rtk_noise_enabled,
             dict(driver.last_stream_errors),
         )
         with driver.semantic_blocks_lock:
@@ -144,6 +153,10 @@ class MinecraftModClientTest(unittest.TestCase):
         driver.use_sim_time = False
         driver.clock_publisher = None
         driver.lidar_rings = ()
+        driver.rtk_fix_publisher = None
+        driver.rtk_status_publisher = None
+        driver.rtk_enabled = False
+        driver.rtk_frame_id = "minecraft_rtk"
 
     def tearDown(self) -> None:
         """Restore mutable driver globals after every test."""
@@ -174,6 +187,15 @@ class MinecraftModClientTest(unittest.TestCase):
             driver.lidar_range_max,
             driver.lidar_frame_id,
             driver.lidar_stream_hz,
+            driver.rtk_fix_publisher,
+            driver.rtk_status_publisher,
+            driver.rtk_enabled,
+            driver.rtk_topic,
+            driver.rtk_status_topic,
+            driver.rtk_frame_id,
+            driver.rtk_stream_hz,
+            driver.rtk_max_range_m,
+            driver.rtk_noise_enabled,
             stream_errors,
         ) = self._saved_state
         with driver.semantic_blocks_lock:
@@ -229,15 +251,21 @@ class MinecraftModClientTest(unittest.TestCase):
         self.assertIn("robonix/primitive/minecraft/deposit_item", names)
 
     def test_capabilities_have_unique_ids_and_no_orphans(self) -> None:
-        """Prevent duplicate [contract] ids (Atlas overwrite bug) and orphaned files."""
+        """Prevent duplicate [contract] ids (Atlas overwrite bug), Chronos leaks, and orphaned files."""
         pkg_root = Path(__file__).resolve().parents[1]
-        manifest = yaml.safe_load((pkg_root / "package_manifest.yaml").read_text(encoding="utf-8"))
         manifest_paths = set()
-        for capability in manifest["capabilities"]:
-            rel = capability.get("path")
-            if rel:
-                self.assertTrue((pkg_root / rel).is_file(), f"missing manifest path: {rel}")
-                manifest_paths.add(rel)
+        for manifest_name in ("package_manifest.yaml", "package_manifest.outdoor.yaml"):
+            manifest = yaml.safe_load((pkg_root / manifest_name).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["package"]["version"], "0.2.0", manifest_name)
+            for capability in manifest["capabilities"]:
+                name = capability["name"]
+                self.assertTrue(capability.get("transport"), f"missing transport on {name}")
+                self.assertFalse(name.endswith("/driver"), f"unexpected legacy driver contract {name}")
+                self.assertFalse(name.startswith("robonix/primitive/clock/"), f"unexpected Chronos contract {name}")
+                rel = capability.get("path")
+                if rel:
+                    self.assertTrue((pkg_root / rel).is_file(), f"missing manifest path in {manifest_name}: {rel}")
+                    manifest_paths.add(rel)
 
         seen_ids: dict[str, str] = {}
         referenced_idls: set[str] = set()
@@ -3060,20 +3088,21 @@ class MinecraftModClientTest(unittest.TestCase):
         self.assertTrue(logged)
 
     def test_lifecycle_stops_clock_last_and_reports_rollback_timeout(self) -> None:
-        """Stop camera, lidar, and chassis before /clock, and report rollback timeout on failure."""
+        """Stop camera, lidar, rtk, and chassis before /clock, and report rollback timeout on failure."""
         order: list[str] = []
         with (
             patch.object(driver, "stop_camera_stream", side_effect=lambda: (order.append("camera"), True)[1]),
             patch.object(driver, "stop_lidar_stream", side_effect=lambda: (order.append("lidar"), True)[1]),
+            patch.object(driver, "stop_rtk_stream", side_effect=lambda: (order.append("rtk"), True)[1]),
             patch.object(driver, "deactivate_chassis", side_effect=lambda: (order.append("chassis_deactivate"), driver.Ok())[1]),
             patch.object(driver, "shutdown_chassis", side_effect=lambda: (order.append("chassis_shutdown"), driver.Ok())[1]),
             patch.object(driver, "stop_clock_stream", side_effect=lambda: (order.append("clock"), True)[1]),
         ):
             self.assertIsInstance(driver.deactivate_camera(), driver.Ok)
-            self.assertEqual(order, ["camera", "lidar", "chassis_deactivate", "clock"])
+            self.assertEqual(order, ["camera", "lidar", "rtk", "chassis_deactivate", "clock"])
             order.clear()
             self.assertIsInstance(driver.shutdown_camera(), driver.Ok)
-            self.assertEqual(order, ["camera", "lidar", "chassis_shutdown", "clock"])
+            self.assertEqual(order, ["camera", "lidar", "rtk", "chassis_shutdown", "clock"])
 
         saved = (driver.rgb_publisher, driver.depth_publisher, driver.extrinsics_publisher, driver.intrinsics_publisher, driver.lidar_publisher, driver.clock_publisher)
         driver.rgb_publisher = driver.depth_publisher = driver.extrinsics_publisher = driver.intrinsics_publisher = driver.lidar_publisher = driver.clock_publisher = object()
@@ -3090,6 +3119,113 @@ class MinecraftModClientTest(unittest.TestCase):
             self.assertIn("clock worker rollback timed out", res.message)
         finally:
             driver.rgb_publisher, driver.depth_publisher, driver.extrinsics_publisher, driver.intrinsics_publisher, driver.lidar_publisher, driver.clock_publisher = saved
+
+    def test_rtk_configuration_validates_bounds_and_types(self) -> None:
+        """Use generic minecraft_rtk default and fail closed on invalid RTK config values."""
+        enabled, topic, status_topic, frame_id, hz, max_range, noise = driver.configured_rtk({})
+        self.assertFalse(enabled)
+        self.assertEqual(topic, "/minecraft/gnss/rtk_fix")
+        self.assertEqual(status_topic, "/minecraft/gnss/rtk_status")
+        self.assertEqual(frame_id, "minecraft_rtk")
+        self.assertEqual(hz, 5.0)
+        self.assertEqual(max_range, 256.0)
+        self.assertTrue(noise)
+        for bad in (
+            {"rtk_enabled": "yes"},
+            {"rtk_topic": "no-slash"},
+            {"rtk_status_topic": 123},
+            {"rtk_frame_id": "  "},
+            {"rtk_stream_hz": True},
+            {"rtk_stream_hz": 0.1},
+            {"rtk_stream_hz": float("nan")},
+            {"rtk_max_range_m": None},
+            {"rtk_max_range_m": 5000.0},
+            {"rtk_noise_enabled": 1},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                driver.configured_rtk(bad)
+
+    def test_publish_rtk_fix_preserves_exact_sim_time_nanos_and_fails_closed(self) -> None:
+        """Preserve 10**16+1 ns sim timestamps and reject missing simTimeNanos or non-finite poses."""
+        class FakePoseWithCovarianceStamped:
+            def __init__(self) -> None:
+                self.header = SimpleNamespace(stamp=SimpleNamespace(sec=0, nanosec=0), frame_id="")
+                self.pose = SimpleNamespace(
+                    pose=SimpleNamespace(
+                        position=SimpleNamespace(x=0.0, y=0.0, z=0.0),
+                        orientation=SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0),
+                    ),
+                    covariance=[],
+                )
+
+        class FakeString:
+            def __init__(self, data: str = "") -> None:
+                self.data = data
+
+        geometry_msgs = ModuleType("geometry_msgs")
+        geometry_msgs_msg = ModuleType("geometry_msgs.msg")
+        geometry_msgs_msg.PoseWithCovarianceStamped = FakePoseWithCovarianceStamped
+        geometry_msgs.msg = geometry_msgs_msg
+        std_msgs = ModuleType("std_msgs")
+        std_msgs_msg = ModuleType("std_msgs.msg")
+        std_msgs_msg.String = FakeString
+        std_msgs.msg = std_msgs_msg
+
+        fix_pub = SimpleNamespace(publish=Mock())
+        status_pub = SimpleNamespace(publish=Mock())
+        driver.rtk_fix_publisher = fix_pub
+        driver.rtk_status_publisher = status_pub
+        driver.rtk_frame_id = "minecraft_rtk"
+        driver.use_sim_time = True
+        precise_ns = 10_000_000_000_000_001
+        valid_result = {
+            "simTimeNanos": precise_ns,
+            "rtkFix": {
+                "valid": True,
+                "fix_type": "RTK_FIXED",
+                "fix_code": 4,
+                "east": 12.5,
+                "north": -3.25,
+                "up": 64.0,
+                "yaw": 0.5,
+                "sigma_xy": 0.05,
+                "sigma_z": 0.10,
+                "sky_visibility": 0.9,
+                "num_sats": 16,
+                "base_id": "rtk_1",
+                "base_distance_m": 15.0,
+                "station_count": 1,
+                "timestamp": 100.0,
+            },
+        }
+        with patch.dict(sys.modules, {
+            "geometry_msgs": geometry_msgs,
+            "geometry_msgs.msg": geometry_msgs_msg,
+            "std_msgs": std_msgs,
+            "std_msgs.msg": std_msgs_msg,
+        }):
+            driver.publish_rtk_fix(valid_result)
+            msg = fix_pub.publish.call_args.args[0]
+            self.assertEqual((msg.header.stamp.sec, msg.header.stamp.nanosec), divmod(precise_ns, 1_000_000_000))
+            self.assertEqual(msg.header.frame_id, "minecraft_rtk")
+            self.assertAlmostEqual(msg.pose.covariance[0], 0.0025)
+            status_payload = json.loads(status_pub.publish.call_args.args[0].data)
+            self.assertEqual(status_payload["sim_time_nanos"], precise_ns)
+            self.assertEqual(status_payload["frame_id"], "minecraft_rtk")
+
+            fix_pub.publish.reset_mock()
+            status_pub.publish.reset_mock()
+            driver.publish_rtk_fix({"simTimeNanos": precise_ns, "rtkFix": {"valid": False, "fix_type": "NO_FIX"}})
+            fix_pub.publish.assert_not_called()
+            status_pub.publish.assert_called_once()
+
+            with self.assertRaisesRegex(ValueError, "simTimeNanos"):
+                driver.publish_rtk_fix({"rtkFix": valid_result["rtkFix"]})
+            with self.assertRaisesRegex(ValueError, "must be finite"):
+                driver.publish_rtk_fix({
+                    "simTimeNanos": precise_ns,
+                    "rtkFix": {**valid_result["rtkFix"], "east": float("nan")},
+                })
 
     def test_lidar_scan_normalizes_no_return_and_preserves_angles(self) -> None:
         """Convert JSON null to the standard positive-infinity LaserScan return."""
@@ -3325,6 +3461,7 @@ class MinecraftModClientTest(unittest.TestCase):
         """Avoid resetting drift/RNG twice when initialize_camera delegates to initialize_chassis."""
         geometry_msgs = ModuleType("geometry_msgs")
         geometry_msgs_msg = ModuleType("geometry_msgs.msg")
+        geometry_msgs_msg.PoseWithCovarianceStamped = type("FakePoseWithCovarianceStamped", (), {})
         geometry_msgs_msg.TransformStamped = type("FakeTransformStamped", (), {})
         geometry_msgs.msg = geometry_msgs_msg
         sensor_msgs = ModuleType("sensor_msgs")

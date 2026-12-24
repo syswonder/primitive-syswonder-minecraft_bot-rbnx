@@ -84,6 +84,9 @@ public final class ElevatorEngine {
             int dMax = 1 + rec.depth;
             clearSlice(level, rec, oldY - 1);
             for (int y = oldY; y < oldY + rec.height; y++) {
+                for (int l = lMin; l <= lMax; l++) {
+                    setBlock(level, rec.localPos(0, l, y), LANDING_DOOR_CLOSED);
+                }
                 for (int d = 1; d <= dMax; d++) {
                     for (int l = lMin; l <= lMax; l++) {
                         setBlock(level, rec.localPos(d, l, y), AIR);

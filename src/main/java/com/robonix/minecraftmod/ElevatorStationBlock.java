@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 package com.robonix.minecraftmod;
 
+import com.google.gson.JsonObject;
 import com.mojang.serialization.MapCodec;
 import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
@@ -119,6 +120,33 @@ public final class ElevatorStationBlock extends HorizontalDirectionalBlock {
             BlockState state, Level level, BlockPos pos, Player player, InteractionHand hand, BlockHitResult hit) {
         if (hand != InteractionHand.MAIN_HAND) {
             return InteractionResult.PASS;
+        }
+        // Holding indoor_mapper: bind this floor's elevator geometry into the offline floor map.
+        boolean holdingIndoor = player.getMainHandItem().is(RtkRegistry.INDOOR_MAPPER.get())
+                || player.getOffhandItem().is(RtkRegistry.INDOOR_MAPPER.get());
+        if (holdingIndoor) {
+            if (!level.isClientSide && level instanceof ServerLevel serverLevel && player instanceof ServerPlayer sp) {
+                ElevatorSavedData data = ElevatorSavedData.get(serverLevel);
+                ElevatorSavedData.ElevatorRecord rec = data.getByColumn(pos.getX(), pos.getZ());
+                if (rec == null) {
+                    rec = data.registerStation(pos, state.getValue(FACING));
+                }
+                ElevatorSavedData.FloorStop here = rec.findFloorByAnchorY(pos.getY());
+                if (here == null) {
+                    rec = data.registerStation(pos, state.getValue(FACING));
+                    here = rec.findFloorByAnchorY(pos.getY());
+                }
+                double ts = serverLevel.getGameTime() / 20.0;
+                var odom = IndoorMapperTracker.computePose(sp, ts);
+                JsonObject extra = rec.floorSurveyExtraJson(here);
+                IndoorMapperTracker.recordMark(sp, odom, "bind_elevator", extra);
+                sp.displayClientMessage(
+                        Component.literal(String.format(
+                                "室内建图仪: 已绑定电梯 [%s] %s（候梯口与轿厢范围已写入离线楼层图）",
+                                rec.id, here.label)),
+                        true);
+            }
+            return InteractionResult.sidedSuccess(level.isClientSide);
         }
 
         if (!level.isClientSide && level instanceof ServerLevel serverLevel && player instanceof ServerPlayer sp) {

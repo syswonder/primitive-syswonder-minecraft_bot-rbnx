@@ -15,6 +15,7 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.Level;
 
 /** Dedicated-server loopback control. No client classes, player session or arbitrary commands. */
@@ -97,6 +98,12 @@ public final class ServerControllerEndpoint implements AutoCloseable {
 
     private CompletableFuture<JsonObject> dispatch(JsonObject json) {
         String cmd = string(json, "cmd");
+        if (cmd.equals("rtk_stations_list")) {
+            return dispatchRtkStations(json);
+        }
+        if (cmd.equals("rtk_mapper_poll")) {
+            return dispatchRtkMapperPoll(json);
+        }
         if (cmd.equals("redstone_io_get") || cmd.equals("redstone_io_set") || cmd.equals("redstone_read")) {
             return dispatchRedstoneIo(cmd, json);
         }
@@ -272,15 +279,121 @@ public final class ServerControllerEndpoint implements AutoCloseable {
         return result;
     }
 
+    private CompletableFuture<JsonObject> dispatchRtkStations(JsonObject json) {
+        String dimension = json.has("dimension") ? string(json, "dimension") : "minecraft:overworld";
+        CompletableFuture<JsonObject> result = new CompletableFuture<>();
+        result.orTimeout(9, TimeUnit.SECONDS);
+        server.execute(() -> {
+            if (closed || result.isDone()) {
+                result.completeExceptionally(new IllegalStateException("server endpoint stopped"));
+                return;
+            }
+            try {
+                ResourceKey<Level> key = ResourceKey.create(Registries.DIMENSION, new ResourceLocation(dimension));
+                ServerLevel level = server.getLevel(key);
+                if (level == null) {
+                    throw new IllegalArgumentException("unknown dimension: " + dimension);
+                }
+                var data = RtkStationSavedData.get(level);
+                if (data.pruneMissing(level)) {
+                    RtkNetwork.broadcastStations(level);
+                }
+                var stations = data.listStations();
+                JsonObject out = new JsonObject();
+                out.addProperty("dimension", dimension);
+                out.add("stations", RtkPhysics.stationsToJson(stations));
+                result.complete(out);
+            } catch (Exception exception) {
+                result.completeExceptionally(exception);
+            }
+        });
+        return result;
+    }
+
+    private CompletableFuture<JsonObject> dispatchRtkMapperPoll(JsonObject json) {
+        String dimension = json.has("dimension") ? string(json, "dimension") : "minecraft:overworld";
+        double maxRangeM = json.has("max_range_m") ? json.get("max_range_m").getAsDouble() : 256.0;
+        if (!Double.isFinite(maxRangeM) || maxRangeM <= 0.0 || maxRangeM > 4096.0) {
+            throw new IllegalArgumentException("max_range_m must be finite and within (0, 4096]");
+        }
+        boolean noiseEnabled = parseOptionalBoolean(json, "noise_enabled", true);
+        CompletableFuture<JsonObject> result = new CompletableFuture<>();
+        result.orTimeout(9, TimeUnit.SECONDS);
+        server.execute(() -> {
+            if (closed || result.isDone()) {
+                result.completeExceptionally(new IllegalStateException("server endpoint stopped"));
+                return;
+            }
+            try {
+                ResourceKey<Level> key = ResourceKey.create(Registries.DIMENSION, new ResourceLocation(dimension));
+                ServerLevel level = server.getLevel(key);
+                if (level == null) {
+                    throw new IllegalArgumentException("unknown dimension: " + dimension);
+                }
+                var data = RtkStationSavedData.get(level);
+                if (data.pruneMissing(level)) {
+                    RtkNetwork.broadcastStations(level);
+                }
+                var stations = data.listStations();
+                double ts = level.getGameTime() / 20.0;
+                JsonArray holders = new JsonArray();
+                JsonArray indoorHolders = new JsonArray();
+                for (ServerPlayer player : level.players()) {
+                    boolean holdingRtk = player.getMainHandItem().is(RtkRegistry.RTK_MAPPER.get())
+                            || player.getOffhandItem().is(RtkRegistry.RTK_MAPPER.get());
+                    if (holdingRtk) {
+                        var fix = RtkPhysics.computeFix(level, player, stations, maxRangeM, noiseEnabled, ts);
+                        JsonObject entry = new JsonObject();
+                        entry.addProperty("player", player.getGameProfile().getName());
+                        entry.addProperty("dimension", dimension);
+                        entry.add("fix", fix.toJson());
+                        holders.add(entry);
+                    }
+                    boolean holdingIndoor = player.getMainHandItem().is(RtkRegistry.INDOOR_MAPPER.get())
+                            || player.getOffhandItem().is(RtkRegistry.INDOOR_MAPPER.get());
+                    if (holdingIndoor) {
+                        var odom = IndoorMapperTracker.computePose(player, ts);
+                        JsonObject entry = new JsonObject();
+                        entry.addProperty("player", player.getGameProfile().getName());
+                        entry.addProperty("dimension", dimension);
+                        entry.add("pose", odom.toJson());
+                        indoorHolders.add(entry);
+                    }
+                }
+                JsonObject out = new JsonObject();
+                out.addProperty("dimension", dimension);
+                out.add("stations", RtkPhysics.stationsToJson(stations));
+                out.add("holders", holders);
+                out.add("indoor_holders", indoorHolders);
+                var mark = RtkMapperTracker.latestMark();
+                if (mark != null && mark.dimension().equals(dimension)) {
+                    out.add("last_mark", mark.toJson());
+                }
+                var indoorMark = IndoorMapperTracker.latestMark();
+                if (indoorMark != null && indoorMark.dimension().equals(dimension)) {
+                    out.add("last_indoor_mark", indoorMark.toJson());
+                }
+                result.complete(out);
+            } catch (Exception exception) {
+                result.completeExceptionally(exception);
+            }
+        });
+        return result;
+    }
+
+    static boolean parseOptionalBoolean(JsonObject json, String field, boolean defaultValue) {
+        if (!json.has(field)) {
+            return defaultValue;
+        }
+        if (!json.get(field).isJsonPrimitive()
+                || !json.getAsJsonPrimitive(field).isBoolean()) {
+            throw new IllegalArgumentException(field + " must be a JSON boolean");
+        }
+        return json.get(field).getAsBoolean();
+    }
+
     static boolean parseOpenDoor(JsonObject json) {
-        if (!json.has("open_door")) {
-            return true;
-        }
-        if (!json.get("open_door").isJsonPrimitive()
-                || !json.getAsJsonPrimitive("open_door").isBoolean()) {
-            throw new IllegalArgumentException("open_door must be a JSON boolean");
-        }
-        return json.get("open_door").getAsBoolean();
+        return parseOptionalBoolean(json, "open_door", true);
     }
 
     private static String string(JsonObject json, String name) {
